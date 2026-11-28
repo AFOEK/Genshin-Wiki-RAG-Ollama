@@ -14,21 +14,32 @@ import time
 import yaml
 import threading
 import traceback
+import faiss
+import gc
+
+import numpy as np
+import pandas as pd
 
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from urllib.parse import unquote
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any
+from copy import deepcopy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "rag"))
 
 from utils.logging_setup import setup_logging
+from core.embed import embed, embedding_model_name
+from core.embedding_workspace import activate_hq_workspace
+from core.paths import resolve_db_path, resolve_faiss_dir
 from qna.engine import retrieve_question_context, build_grounded_answer_prompt
 from qna.generators import generate
-from qna.utils import extract_entity_terms
+from qna.utils import extract_entity_terms, normalize_query_vec
 from qna.types import RetrievalResult
-from qna.retrieval_metrics import RetrievalMetrics, make_retrieval_metric_record
+from qna.retrievers import FaissRetriever, faiss_retriever_cache
+from qna.retrieval_metrics import RetrievalMetrics, make_retrieval_metric_record, DenseRetrievalMetrics, make_dense_metric_record
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -97,6 +108,22 @@ NEGATIVE_VALIDATION_SCHEMA = {
         "answerable_from_candidate",
         "confidence",
         "reason",
+    ],
+    "additionalProperties": False,
+}
+
+RETRIEVAL_TEST_VALIDATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer_supported": {"type": "boolean"},
+        "question_unambiguous": {"type": "boolean"},
+        "question_self_contained": {"type": "boolean"},
+        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "reason": {"type": "string", "maxLength": 300},
+    },
+    "required": [
+        "answer_supported", "question_unambiguous",
+        "question_self_contained", "confidence", "reason",
     ],
     "additionalProperties": False,
 }
@@ -1521,6 +1548,626 @@ def make_double_negative_record(*, base_id: str, question: str, positive: dict, 
         },
     }
 
+def normalize_document_title(title: str) -> str:
+    return normalize_for_match(unquote(str(title or "")).replace("_", " "))
+
+def normalize_document_url(url: str) -> str:
+    return unquote(str(url or "")).strip().rstrip("/").casefold()
+
+def load_test_exclusions(paths: list[str]) -> dict:
+    titles, urls, questions = set(), set(), set()
+
+    def add_document(title, url):
+        if title:
+            titles.add(normalize_document_title(title))
+        if url:
+            urls.add(normalize_document_url(url))
+
+    for raw_path in paths:
+        path = resolve_user_path(raw_path)
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                metadata = row.get("metadata") or {}
+                question = row.get("question") or row.get("query") or metadata.get("question")
+                if question:
+                    questions.add(normalize_for_match(question))
+                add_document(metadata.get("title"), metadata.get("url"))
+                add_document(row.get("title"), row.get("url"))
+
+                for key in ("positive", "negative_1", "negative_2"):
+                    passage = row.get(key) or {}
+                    if isinstance(passage, dict):
+                        add_document(passage.get("title"), passage.get("url"))
+
+                for message in row.get("messages", []):
+                    if message.get("role") != "user":
+                        continue
+                    content = message.get("content", "")
+                    headers = re.findall(
+                        r"(?m)^\[chunk_id=\d+\]\s*title=(.*?)\s*\|\s*source=.*?\s*\|\s*url=([^\n]*)",
+                        content,
+                    )
+                    for title, url in headers:
+                        add_document(title, url)
+
+    if not titles and not urls:
+        raise RuntimeError("No historical document identities found in exclusion datasets")
+
+    log.info("[TEST_EXCLUSION] titles=%d urls=%d questions=%d", len(titles), len(urls), len(questions))
+    return {"titles": titles, "urls": urls, "questions": questions}
+
+def is_excluded_test_document(row: dict, exclusions: dict) -> bool:
+    title = normalize_document_title(row.get("title"))
+    url = normalize_document_url(row.get("url"))
+    return (
+        (bool(title) and title in exclusions["titles"]) or (bool(url) and url in exclusions["urls"])
+    )
+
+def corpus_fingerprint(db_path: Path) -> dict:
+    digest = hashlib.sha256()
+    count = 0
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        rows = conn.execute("""
+            SELECT c.chunk_id, c.doc_id, c.text, d.title, d.source, d.url
+            FROM chunks c
+            JOIN docs d ON d.doc_id = c.doc_id
+            WHERE c.is_active = 1 AND COALESCE(d.status, 1) = 1
+            ORDER BY c.chunk_id
+        """)
+        for row in rows:
+            digest.update(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            digest.update(b"\n")
+            count += 1
+
+    if count == 0:
+        raise RuntimeError("Active corpus is empty")
+    return {"sha256": digest.hexdigest(), "chunks": count}
+
+def validate_test_question(
+    *, question: str, reference_answer: str, source_text: str,
+    title: str, ollama_url: str, validator_model: str,
+    timeout: int, think, options: dict, min_confidence: float = 0.90,
+) -> tuple[bool, dict]:
+    prompt = f"""
+Evaluate the following question and reference answer for a semantic retrieval benchmark.
+Use ONLY the supplied source passage.
+
+Source title: {title}
+Source passage:
+{source_text}
+
+Question: {question}
+Reference answer: {reference_answer}
+
+Rules:
+- answer_supported: true only if the passage directly supports the complete reference answer.
+- question_unambiguous: true only if the question has a clear intended meaning.
+- question_self_contained: true only if the question is understandable without seeing the passage.
+- Reject questions requiring external information or referring to an unspecified entity.
+- Reject unsupported, incomplete, misleading, or contradictory answers.
+- Return a JSON object matching the requested schema.
+""".strip()
+
+    raw = ollama_generate(
+        ollama_url, validator_model, prompt,
+        timeout=timeout,
+        response_format=RETRIEVAL_TEST_VALIDATION_SCHEMA,
+        temperature=0.0, thinking=think, options=options,
+    )
+    result = extract_json_object(raw)
+    confidence = float(result["confidence"])
+    valid = (
+        result["answer_supported"] is True
+        and result["question_unambiguous"] is True
+        and result["question_self_contained"] is True
+        and min_confidence <= confidence <= 1.0
+    )
+    return valid, result
+
+def generate_retrieval_test(cfg: dict, args) -> None:
+    ds_cfg = cfg.get("dataset_creation", {}) or {}
+    test_cfg = cfg.get("retrieval_test_creation", {}) or {}
+    ollama_cfg = cfg.get("ollama", {}) or {}
+
+    db_path = resolve_db_path(cfg)
+    output_path = resolve_user_path(args.out)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    target = int(args.limit or test_cfg.get("target_questions", 1000))
+    seed = int(args.seed if args.seed is not None else test_cfg.get("seed", 7027))
+    min_chars = int(args.min_chars or test_cfg.get("min_chars", 350))
+    max_chars = int(args.max_chars or test_cfg.get("max_chars", 2500))
+    candidate_limit = int(args.candidate_limit or max(target * 10, 1000))
+    min_confidence = float(test_cfg.get("minimum_validation_confidence", 0.90))
+    timeout = int(ds_cfg.get("request_timeout", 600))
+    sources = cfg_sources(args.sources, ds_cfg.get("sources", "genshin_wiki,kqm_tcl,kqm_news,honey,genshin_gg,game8"))
+
+    if target < 1 or candidate_limit < target:
+        raise ValueError("Invalid target or candidate limit")
+    if not args.exclude_dataset:
+        raise ValueError("Provide the original training and validation datasets using --exclude-dataset")
+    if output_path.exists():
+        raise FileExistsError(f"Completed benchmark already exists: {output_path}")
+
+    ollama_url = args.ollama_url or ds_cfg.get("ollama_url") or ollama_cfg.get("base_url", "http://localhost:11434")
+    draft_model = args.model or ds_cfg.get("draft_model") or ollama_cfg.get("qa_model")
+    validator_model = test_cfg.get("validator_model") or ds_cfg.get("validator_model") or draft_model
+    draft_options = cfg_options(test_cfg.get("draft_options"), {
+        "temperature": 0.15, "top_p": 0.9, "num_predict": 512,
+    })
+    validator_options = cfg_options(test_cfg.get("validator_options"), {
+        "temperature": 0.0, "top_p": 0.9, "num_predict": 256,
+    })
+
+    exclusions = load_test_exclusions(args.exclude_dataset)
+    corpus = corpus_fingerprint(db_path)
+    log.info("[TEST] corpus=%s chunks=%d", corpus["sha256"], corpus["chunks"])
+
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        source_rows = fetch_chunks(
+            conn, sources=sources, limit=candidate_limit,
+            min_chars=min_chars, max_chars=max_chars, seed=seed,
+        )
+
+    candidates = [dict(row) for row in source_rows]
+    candidates = [row for row in candidates if not is_excluded_test_document(row, exclusions)]
+    log.info("[TEST] candidates after historical exclusion=%d", len(candidates))
+
+    partial_path = output_path.with_suffix(output_path.suffix + ".partial")
+    accepted, rejected, processed = 0, 0, 0
+    seen_questions = set(exclusions["questions"])
+    seen_docs = set()
+    seen_ids = set()
+
+    if partial_path.exists():
+        if not args.append:
+            raise FileExistsError(f"Partial benchmark exists. Resume using --append: {partial_path}")
+        with partial_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                record = json.loads(line)
+                if record["corpus_sha256"] != corpus["sha256"] or record["generation_seed"] != seed:
+                    raise RuntimeError("Partial benchmark corpus or seed mismatch")
+                seen_questions.add(normalize_for_match(record["question"]))
+                seen_docs.add(int(record["positive_doc_id"]))
+                seen_ids.add(record["id"])
+                accepted += 1
+
+    with partial_path.open("a" if partial_path.exists() else "x", encoding="utf-8") as output:
+        for row in candidates:
+            if accepted >= target:
+                break
+
+            chunk_id, doc_id = int(row["chunk_id"]), int(row["doc_id"])
+            title, source, url = str(row.get("title") or ""), str(row.get("source") or ""), str(row.get("url") or "")
+            raw_text = str(row.get("text") or "")
+            text = clean_text(raw_text)[:max_chars]
+
+            if doc_id in seen_docs or not is_good_chunk(text, title, source):
+                continue
+
+            processed += 1
+            prompt = make_prompt(title=title, source=source, url=url, text=text, n=1)
+
+            try:
+                raw = ollama_generate(
+                    ollama_url, draft_model, prompt,
+                    timeout=timeout, thinking=False,
+                    options={**draft_options, "seed": stable_seed(seed, chunk_id, "test_draft") % (2**31 - 1)},
+                )
+                items = extract_json_array(raw)
+                if not items or not isinstance(items[0], dict):
+                    rejected += 1
+                    continue
+
+                item = items[0]
+                question = str(item.get("question") or "").strip()
+                reference_answer = str(item.get("reference_answer") or item.get("answer") or "").strip()
+                question_key = normalize_for_match(question)
+
+                if not question or not reference_answer or is_low_value_question(question):
+                    rejected += 1
+                    continue
+                if question_key in seen_questions:
+                    rejected += 1
+                    continue
+
+                valid, validation = validate_test_question(
+                    question=question, reference_answer=reference_answer,
+                    source_text=text, title=title, ollama_url=ollama_url,
+                    validator_model=validator_model, timeout=timeout,
+                    think=False, options=validator_options,
+                    min_confidence=min_confidence,
+                )
+                if not valid:
+                    rejected += 1
+                    continue
+
+            except (ValueError, KeyError, TypeError) as exc:
+                log.warning("[TEST] Rejected chunk=%d: %s", chunk_id, exc)
+                rejected += 1
+                continue
+
+            record_id = make_record_id(chunk_id, question)
+            if record_id in seen_ids:
+                continue
+
+            record = {
+                "id": record_id,
+                "question": question,
+                "reference_answer": reference_answer,
+                "positive_chunk_id": chunk_id,
+                "positive_doc_id": doc_id,
+                "title": title,
+                "source": source,
+                "url": url,
+                "source_text_sha256": hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+                "corpus_sha256": corpus["sha256"],
+                "corpus_chunks": corpus["chunks"],
+                "generation_seed": seed,
+                "draft_model": draft_model,
+                "validator_model": validator_model,
+                "semantic_validated": True,
+                "validation": validation,
+            }
+            output.write(json.dumps(record, ensure_ascii=False) + "\n")
+            output.flush()
+            seen_questions.add(question_key)
+            seen_docs.add(doc_id)
+            seen_ids.add(record_id)
+            accepted += 1
+
+            log.info("[TEST] accepted=%d/%d rejected=%d processed=%d", accepted, target, rejected, processed)
+
+    if accepted < target:
+        raise RuntimeError(f"Only {accepted}/{target} accepted. Increase --candidate-limit and resume with --append")
+
+    if corpus_fingerprint(db_path) != corpus:
+        raise RuntimeError("Corpus changed during test generation. Do not use this benchmark.")
+
+    partial_path.replace(output_path)
+    log.info("[TEST_COMPLETE] questions=%d rejected=%d output=%s", accepted, rejected, output_path)
+
+
+def load_benchmark(path: Path) -> list[dict]:
+    rows = []
+    with path.open("r", encoding="utf-8") as f:
+        for line_number, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            metadata = row.get("metadata") or {}
+            positive = row.get("positive") or {}
+            question = (row.get("question") or metadata.get("question"))
+            chunk_id = row.get("positive_chunk_id", metadata.get("positive_chunk_id", positive.get("chunk_id")))
+            doc_id = row.get("positive_doc_id", metadata.get("positive_doc_id", positive.get("doc_id")))
+            if not question:
+                raise ValueError(f"Missing question on line {line_number}")
+            if chunk_id is None or doc_id is None:
+                raise ValueError(f"Missing relevance labels on line " f"{line_number}")
+            rows.append({
+                "id": str(row.get("id") or f"query_{line_number}"),
+                "question": question,
+                "positive_chunk_id": int(chunk_id),
+                "positive_doc_id": int(doc_id),
+                "corpus_sha256": row.get("corpus_sha256"),
+                "source_text_sha256": row.get("source_text_sha256"),
+            })
+    if not rows:
+        raise RuntimeError("Empty benchmark dataset")
+    ids = [row["id"] for row in rows]
+    if len(ids) != len(set(ids)):
+        raise RuntimeError("Duplicate benchmark query identifiers")
+    return rows
+
+def configure_model(base_cfg: dict, model_dir: Path) -> dict:
+    cfg = deepcopy(base_cfg)
+    model_dir = model_dir.resolve()
+    metadata_path = (model_dir / "quantum_config.json")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    mode = metadata["adapter_mode"]
+    seed = metadata["seed"]
+    regime = (
+        "noise"
+        if metadata.get("use_ibm_fake_noise")
+        else (
+            "ideal"
+            if metadata.get("shots") is None
+            else "ideal_shots"
+        )
+    )
+    preset = (metadata.get("module_target_preset") or "pooled")
+    model_id = (f"{regime}__{mode}__{preset}" f"__seed_{seed}")
+
+    cfg.setdefault("runtime", {}).update({
+        "embedding_provider": "quantum_peft",
+        "faiss_expected_model": "runtime",
+        "faiss_model_mismatch": "error",
+    })
+
+    cfg.setdefault("quantum_peft", {}).update({
+        "model_dir": str(model_dir),
+        "model_id": model_id,
+        "weights_kind": "adapter",
+        "auto_prepare": True,
+        "query_max_length": int(metadata.get("query_max_length", 80)),
+        "document_max_length": int(metadata.get("document_max_length", 320)),
+        "include_document_title": True,
+    })
+    cfg.setdefault("embedding_workspace", {}).update({"enabled": True, "build_turbovec": False})
+    cfg.setdefault("faiss", {}).update({"index_mode": "flat_ip", "metric": "cosine"})
+    cfg.setdefault("retrieval_cache", {})["enabled"] = False
+    return cfg
+
+def configure_ollama_baseline(base_cfg: dict) -> dict:
+    cfg = deepcopy(base_cfg)
+    cfg.setdefault("runtime", {}).update({
+        "embedding_provider": "ollama",
+        "faiss_expected_model": "runtime",
+        "faiss_model_mismatch": "error",
+    })
+    cfg.setdefault("embedding_workspace", {}).update({
+        "enabled": False,
+    })
+    cfg.setdefault("quantum_peft", {}).update({
+        "auto_prepare": False,
+    })
+    cfg.setdefault("retrieval_cache", {}).update({
+        "enabled": False,
+    })
+    cfg.setdefault("faiss", {}).update({
+        "index_mode": "flat_ip",
+        "metric": "cosine",
+    })
+    cfg.setdefault("ollama", {}).update({
+        "embed_keep_alive": "30m",
+    })
+    return cfg
+
+def load_chunk_document_mapping(cfg: dict) -> dict:
+    db_path = resolve_db_path(cfg)
+    with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        rows = conn.execute("""
+            SELECT c.chunk_id, c.doc_id
+            FROM chunks c
+            JOIN docs d
+                ON c.doc_id = d.doc_id
+            WHERE c.is_active = 1
+              AND COALESCE(d.status, 1) = 1
+        """)
+        return {int(chunk_id): int(doc_id) for chunk_id, doc_id in rows}
+
+
+def validate_benchmark(benchmark: list[dict], chunk_to_doc: dict):
+    for row in benchmark:
+        actual_doc_id = chunk_to_doc.get(row["positive_chunk_id"])
+        if actual_doc_id != row["positive_doc_id"]:
+            raise RuntimeError(f"Invalid benchmark relevance label: " f"{row['id']}")
+
+
+def benchmark_model(base_cfg: dict, model_dir: Path | None, benchmark: list[dict], output_root: Path, top_k: int = 100):
+    is_baseline = model_dir is None
+    if is_baseline:
+        cfg = configure_ollama_baseline(base_cfg)
+    else:
+        cfg = configure_model(base_cfg, model_dir,)
+
+    corpus_info = validate_test_corpus(benchmark, resolve_db_path(cfg))
+    model_id = embedding_model_name(cfg)
+    run_name = (f"baseline__ollama__{model_id.replace(':', '_')}" if is_baseline else model_id)
+    output_dir = output_root / run_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print("\n" + "=" * 70)
+    print("Benchmarking:", model_id)
+    print("=" * 70)
+
+    # Build or reuse model-specific embeddings and FAISS.
+    prepare_started = time.perf_counter()
+    if is_baseline:
+        print("[BASELINE] Reusing existing Ollama FAISS index")
+    else:
+        print("[PEFT] Preparing model-specific workspace")
+        cfg = activate_hq_workspace(cfg)
+    prepare_seconds = (time.perf_counter() - prepare_started)
+
+    # Load the same FAISS retriever used by production.
+    retriever = FaissRetriever(resolve_faiss_dir(cfg), expected_model=model_id, mismatch_policy="error")
+    if not isinstance(retriever.index, faiss.IndexFlat):
+        raise RuntimeError("Benchmark requires an exact FAISS Flat index")
+    if retriever.index.metric_type != faiss.METRIC_INNER_PRODUCT:
+        raise RuntimeError("Benchmark requires inner-product search")
+    if retriever.meta.get("metric") != "cosine":
+        raise RuntimeError("FAISS index was not configured for cosine similarity")
+    if retriever.meta.get("normalized") is not True:
+        raise RuntimeError("FAISS index does not report normalized vectors")
+    if retriever.index.ntotal != len(retriever.ids):
+        raise RuntimeError("FAISS index and chunk ID count mismatch")
+    if len(retriever.ids) != len(set(retriever.ids.tolist())):
+        raise RuntimeError("Duplicate FAISS chunk IDs detected")
+
+    print("[FAISS] Model:", retriever.model)
+    print("[FAISS] Dimensions:", retriever.dims)
+    print("[FAISS] Indexed vectors:", retriever.index.ntotal)
+    print("[FAISS] Exact search verification: PASSED")
+    chunk_to_doc = load_chunk_document_mapping(cfg)
+    validate_benchmark(benchmark, chunk_to_doc)
+    indexed_ids = {int(cid) for cid in retriever.ids}
+    if indexed_ids != set(chunk_to_doc):
+        raise RuntimeError("FAISS index does not match active corpus")
+    actual_k = min(top_k, retriever.index.ntotal)
+    metrics = DenseRetrievalMetrics(top_k=actual_k)
+
+    # Exclude initial model-loading time from warm latency.
+    embed(cfg, "Embedding benchmark warm-up", mode="query")
+
+    for i, row in enumerate(benchmark, 1):
+        query_started = time.perf_counter()
+        blob, dims = embed(cfg, row["question"], mode="query")
+        query_vector = normalize_query_vec(blob, dims)
+        if not np.isfinite(query_vector).all():
+            raise RuntimeError(f"Nonfinite query embedding: {row['id']}")
+
+        if np.linalg.norm(query_vector) <= 1e-12:
+            raise RuntimeError(f"Zero-norm query embedding: {row['id']}")
+        
+        embedding_ms = (time.perf_counter() - query_started) * 1000
+        if dims != retriever.dims:
+            raise RuntimeError("Query/index dimension mismatch")
+
+        search_started = time.perf_counter()
+        results = retriever.search(query_vector, actual_k)
+        search_ms = (time.perf_counter() - search_started) * 1000
+
+        retrieved_chunks = [int(chunk_id) for chunk_id, score in results]
+        retrieved_docs = [chunk_to_doc[chunk_id] for chunk_id in retrieved_chunks]
+
+        record = make_dense_metric_record(
+            query_id=row["id"],
+            question=row["question"],
+            positive_chunk_id=(row["positive_chunk_id"]),
+            positive_doc_id=(row["positive_doc_id"]),
+            retrieved_chunk_ids=retrieved_chunks,
+            retrieved_doc_ids=retrieved_docs,
+            embedding_latency_ms=embedding_ms,
+            search_latency_ms=search_ms,
+        )
+        metrics.add(record)
+        if i % 25 == 0:
+            print(f"[{model_id}] " f"{i}/{len(benchmark)} queries")
+
+    assert len(metrics) == len(benchmark)
+
+    metadata = {
+        "model": model_id,
+        "run_name": run_name,
+        "architecture": ("frozen_snowflake" if is_baseline else cfg["quantum_peft"]["model_id"]),
+        "embedding_backend": (cfg["runtime"]["embedding_provider"]),
+        "model_dir": (str(model_dir) if model_dir is not None else None),
+        "is_unadapted_baseline": is_baseline,
+        "corpus_chunks": int(retriever.index.ntotal),
+        "benchmark_queries": len(benchmark),
+        "workspace_prepare_seconds": prepare_seconds,
+        "index_type": type(retriever.index).__name__,
+        "metric": "cosine",
+        "search_k": actual_k,
+        "embedding_dimension": retriever.dims,
+        "database": str(resolve_db_path(cfg)),
+        "benchmark_sha256": hashlib.sha256(json.dumps(benchmark, sort_keys=True, ensure_ascii=False,).encode("utf-8")).hexdigest(),
+        "corpus_chunk_ids_sha256": hashlib.sha256(np.asarray(sorted(chunk_to_doc), dtype="<i8",).tobytes()).hexdigest(),
+        "corpus_sha256": corpus_info["sha256"],
+    }
+    metrics.save(output_dir, run_id="embedding_benchmark", metadata=metadata)
+    metrics.print()
+    result = {**metadata, **metrics.summary(), "status": "completed"}
+    (output_dir / "summary.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
+
+def discover_models(models_root: Path, seed: int = 42) -> list[Path]:
+    models = []
+    for config_path in sorted(models_root.rglob("quantum_config.json")):
+        model_dir = config_path.parent
+        meta = json.loads(config_path.read_text(encoding="utf-8"))
+        if int(meta["seed"]) != seed:
+            continue
+        if meta.get("use_ibm_fake_noise", False):
+            continue
+        if not (model_dir / "adapter.safetensors").is_file():
+            print("[SKIP] Missing adapter:", model_dir)
+            continue
+        if meta.get("reconstructed_frozen_parameters", False):
+            print("[SKIP] Reconstructed adapter:", model_dir)
+            continue
+        models.append(model_dir)
+    if not models:
+        raise RuntimeError("No eligible exported models found")
+    return models
+
+def validate_test_corpus(benchmark: list[dict], db_path: Path) -> dict:
+    expected_hashes = {row.get("corpus_sha256") for row in benchmark}
+    if len(expected_hashes) != 1 or None in expected_hashes:
+        raise RuntimeError("Benchmark has missing or inconsistent corpus fingerprints")
+
+    actual = corpus_fingerprint(db_path)
+    expected = next(iter(expected_hashes))
+    if actual["sha256"] != expected:
+        raise RuntimeError(
+            f"Benchmark corpus mismatch: expected={expected}, actual={actual['sha256']}"
+        )
+    log.info("[BENCHMARK] Corpus verification PASSED: %d chunks", actual["chunks"])
+    return actual
+
+def run_fixed_benchmark(cfg: dict, args) -> None:
+    if not args.benchmark:
+        raise ValueError("--benchmark is required")
+    if not args.out:
+        raise ValueError("--out is required")
+    if args.top_k < 1:
+        raise ValueError("--top-k must be positive")
+
+    benchmark_path = resolve_user_path(args.benchmark)
+    output_root = resolve_user_path(args.out)
+    seed = int(args.seed if args.seed is not None else 42)
+    benchmark = load_benchmark(benchmark_path)
+
+    if args.limit_queries > 0:
+        benchmark = benchmark[:args.limit_queries]
+
+    validate_test_corpus(benchmark, resolve_db_path(cfg))
+    configurations = []
+
+    if args.baseline_only or args.include_baseline:
+        configurations.append(None)
+
+    if not args.baseline_only:
+        if not args.models:
+            raise ValueError("--models is required for PEFT benchmarking")
+        models = discover_models(resolve_user_path(args.models), seed=seed)
+        for model_dir in models:
+            meta = json.loads((model_dir / "quantum_config.json").read_text(encoding="utf-8"))
+            if args.select and meta["adapter_mode"] not in args.select:
+                continue
+            configurations.append(model_dir)
+
+    if not configurations:
+        raise RuntimeError("No benchmark configurations selected")
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    summary_path = output_root / "benchmark_summary.csv"
+    if summary_path.exists():
+        raise FileExistsError(f"Use a new output directory: {summary_path}")
+
+    results = []
+    for model_dir in configurations:
+        try:
+            result = benchmark_model(
+                base_cfg=cfg, model_dir=model_dir, benchmark=benchmark,
+                output_root=output_root, top_k=args.top_k,
+            )
+            results.append(result)
+        except Exception as exc:
+            log.exception("[BENCHMARK_FAILED] model=%s", model_dir)
+            results.append({
+                "model_dir": str(model_dir) if model_dir else None,
+                "status": "failed", "error": repr(exc),
+            })
+        finally:
+            faiss_retriever_cache.clear()
+            gc.collect()
+
+        pd.json_normalize(results).to_csv(summary_path, index=False)
+
+    completed = sum(row["status"] == "completed" for row in results)
+    log.info("[BENCHMARK_COMPLETE] completed=%d/%d output=%s", completed, len(results), output_root)
+    if completed != len(results):
+        raise RuntimeError("One or more benchmark configurations failed")
+
 def main() -> None:
     ap = argparse.ArgumentParser()
 
@@ -1547,6 +2194,18 @@ def main() -> None:
     ap.add_argument("--backend", default=None)
     ap.add_argument("--append", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--flush-every", type=int, default=None)
+    ap.add_argument("--mode", choices=["sft", "generate-test", "benchmark"], default="sft")
+    ap.add_argument("--benchmark", default=None)
+    ap.add_argument("--models", default=None)
+    ap.add_argument("--exclude-dataset", nargs="+", default=None)
+    ap.add_argument("--candidate-limit", type=int, default=None)
+    ap.add_argument("--top-k", type=int, default=100)
+    ap.add_argument("--limit-queries", type=int, default=0)
+    ap.add_argument("--select", nargs="+", default=None)
+
+    baseline_group = ap.add_mutually_exclusive_group()
+    baseline_group.add_argument("--baseline-only", action="store_true")
+    baseline_group.add_argument("--include-baseline", action="store_true")
 
     args = ap.parse_args()
 
@@ -1555,6 +2214,19 @@ def main() -> None:
         cfg.get("logging", {}).get("file"),
         cfg.get("logging", {}).get("level", "INFO")
     )
+    if args.mode in {"generate-test", "benchmark"} and args.db:
+        ap.error("For retrieval experiments, configure the database in YAML to keep database and index paths consistent")
+
+    if args.mode == "generate-test":
+        if not args.out:
+            ap.error("--out must specify the test JSONL file")
+        generate_retrieval_test(cfg, args)
+        return
+
+    if args.mode == "benchmark":
+        run_fixed_benchmark(cfg, args)
+        return
+    
     ds_cfg = cfg.get("dataset_creation", {}) or {}
     retriever_name = str(ds_cfg.get("retriever", "hybrid")).strip().lower()
     backend = str(args.backend or ds_cfg.get("backend") or cfg.get("runtime", {}).get("embedding_provider", "ollama")).strip().lower()

@@ -356,6 +356,25 @@ kaggle:
     train_size: 1550000
     batch_add: 2500
 
+retrieval_test_creation:
+  target_questions: 1000
+  seed: 7027
+  min_chars: 350
+  max_chars: 2500
+  minimum_validation_confidence: 0.90
+
+  validator_model: qwen3.8:latest
+
+  draft_options:
+    temperature: 0.15
+    top_p: 0.9
+    num_predict: 512
+
+  validator_options:
+    temperature: 0.0
+    top_p: 0.9
+    num_predict: 256
+
 dataset_creation:
   db_path: null
   out_dir: rag/data/training
