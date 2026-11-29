@@ -35,6 +35,7 @@ llamacpp:
 embedding_workspace:
   enabled: true
   build_turbovec: false
+  snapshot_mode: full
 
 fts5:
   batch_size: 2000

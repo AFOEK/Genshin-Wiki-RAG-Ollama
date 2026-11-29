@@ -19,7 +19,6 @@ from core.pipeline import defang_tables
 
 log = logging.getLogger(__name__)
 
-
 def _absolute(root: Path, raw: str) -> Path:
     value = Path(raw).expanduser()
     return (value if value.is_absolute() else root / value).resolve()
@@ -30,7 +29,6 @@ def _file_stat(path: Path) -> dict | None:
         return None
     stat = path.stat()
     return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
-
 
 
 def _identity(cfg: dict, root: Path, source: Path) -> dict:
@@ -50,6 +48,7 @@ def _identity(cfg: dict, root: Path, source: Path) -> dict:
         "embedding_prompts": cfg.get("embedding_prompts", {}),
         "faiss": cfg.get("faiss", {}),
         "build_turbovec": bool(cfg.get("embedding_workspace", {}).get("build_turbovec", True)),
+        "snapshot_mode": cfg.get("embedding_workspace", {}).get("snapshot_mode", "full"),
         "turbovec": {
             key: cfg.get("turbovec", {}).get(key)
             for key in (
@@ -106,22 +105,80 @@ def _identity(cfg: dict, root: Path, source: Path) -> dict:
 
     return identity
 
-
-def _copy_snapshot(original: Path, target: Path):
+def _copy_snapshot(original: Path, target: Path, *, minimal: bool = False):
     if target.exists():
         return
 
     temp = target.with_suffix(".copying.sqlite")
     temp.unlink(missing_ok=True)
 
-    with closing(sqlite3.connect(
-        f"{original.as_uri()}?mode=ro",
-        uri=True,
-    )) as src:
-        with closing(sqlite3.connect(str(temp))) as dst:
-            src.backup(dst, pages=1000)
+    try:
+        if not minimal:
+            with closing(sqlite3.connect(f"{original.as_uri()}?mode=ro", uri=True)) as src:
+                with closing(sqlite3.connect(str(temp))) as dst:
+                    src.backup(dst, pages=1000)
+        else:
+            with closing(sqlite3.connect(str(temp), uri=True, timeout=120)) as conn:
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("ATTACH DATABASE ? AS source_db", (f"{original.as_uri()}?mode=ro",))
+                conn.executescript("""
+                    CREATE TABLE docs (
+                        doc_id INTEGER PRIMARY KEY,
+                        source TEXT,
+                        url TEXT,
+                        title TEXT,
+                        status INTEGER DEFAULT 1
+                    );
+                    CREATE TABLE chunks (
+                        chunk_id INTEGER PRIMARY KEY,
+                        doc_id INTEGER NOT NULL,
+                        text TEXT,
+                        is_active INTEGER DEFAULT 1,
+                        FOREIGN KEY (doc_id) REFERENCES docs(doc_id)
+                    );
+                    CREATE TABLE embeddings (
+                        chunk_id INTEGER PRIMARY KEY,
+                        dims INTEGER,
+                        vector BLOB,
+                        FOREIGN KEY (chunk_id) REFERENCES chunks(chunk_id)
+                    );
+                    CREATE TABLE embedding_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    );
+                    CREATE INDEX idx_chunks_doc_id ON chunks(doc_id);
+                """)
+                conn.execute("BEGIN")
+                conn.execute("""
+                    INSERT INTO docs(doc_id, source, url, title, status)
+                    SELECT d.doc_id, d.source, d.url, d.title, d.status
+                    FROM source_db.docs d
+                    WHERE COALESCE(d.status, 1)=1
+                      AND EXISTS (
+                          SELECT 1 FROM source_db.chunks c
+                          WHERE c.doc_id=d.doc_id AND c.is_active=1
+                      )
+                """)
+                conn.execute("""
+                    INSERT INTO chunks(chunk_id, doc_id, text, is_active)
+                    SELECT c.chunk_id, c.doc_id, c.text, c.is_active
+                    FROM source_db.chunks c
+                    JOIN main.docs d ON d.doc_id=c.doc_id
+                    WHERE c.is_active=1
+                """)
+                docs = conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+                chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+                if chunks == 0:
+                    raise RuntimeError("Minimal corpus snapshot is empty")
+                conn.commit()
+                conn.execute("DETACH DATABASE source_db")
+                log.info("[SNAPSHOT] Minimal snapshot: %d documents, %d chunks", docs, chunks)
 
-    temp.replace(target)
+        temp.replace(target)
+        log.info("[SNAPSHOT] Created %s (%.2f GiB)", target, target.stat().st_size / 1024**3)
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
 
 def _embed_missing(cfg: dict, target: Path, signature: str, batch_size: int) -> int:
     with sqlite3.connect(str(target), timeout=120) as conn:
@@ -238,6 +295,9 @@ def activate_hq_workspace(cfg: dict, *, embed_only: bool = False,) -> dict:
     cfg.setdefault("runtime", {})["embedding_provider"] = provider
     qcfg = cfg.get("quantum_peft", {}) or {}
     wcfg = cfg.get("embedding_workspace", {}) or {}
+    snapshot_mode = str(wcfg.get("snapshot_mode", "full")).lower()
+    if snapshot_mode not in {"full", "minimal"}:
+        raise ValueError(f"Unsupported snapshot mode: {snapshot_mode}")
     build_turbovec = bool(wcfg.get("build_turbovec", True))
     enabled = bool(wcfg.get("enabled", False))
     if provider == "quantum_peft":
@@ -288,7 +348,7 @@ def activate_hq_workspace(cfg: dict, *, embed_only: bool = False,) -> dict:
     lock = FileLock(str(workspace / "prepare.lock"),  timeout=-1,)
     with lock:
         # Reuse the original corpus without crawling.
-        _copy_snapshot(original, target)
+        _copy_snapshot(original, target, minimal=(snapshot_mode == "minimal"))
         # Generate or resume embeddings.
         count = _embed_missing(cfg, target, digest, batch_size,)
         if count == 0:

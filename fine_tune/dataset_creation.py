@@ -1915,6 +1915,8 @@ def configure_ollama_baseline(base_cfg: dict) -> dict:
     })
     cfg.setdefault("embedding_workspace", {}).update({
         "enabled": False,
+        "build_turbovec": False,
+        "snapshot_mode": "minimal",
     })
     cfg.setdefault("quantum_peft", {}).update({
         "auto_prepare": False,
