@@ -57,6 +57,7 @@ class HybridQuantumRetriever(nn.Module):
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.encoder_device = (encoder_device if encoder_device is not None else ENCODER_DEVICE)
         self.module_adapter_device = (module_adapter_device)
+        self.adapter_device = self.encoder_device if adapter_mode in {"classical_lora", "classical_dvora"} else QUANTUM_DEVICE
         self.encoder = AutoModel.from_pretrained(model_name, **self.model_profile["model_kwargs"],).to(self.encoder_device)
         num_layers = get_num_encoder_layers(self.encoder)
         self.module_trainable_layers = resolve_module_layer_indices(num_layers=num_layers, layer_policy=module_layer_policy, last_k=module_last_k, selected_layers=module_selected_layers,)
@@ -89,9 +90,9 @@ class HybridQuantumRetriever(nn.Module):
             )
             self.adapter = nn.Identity()
         elif adapter_mode == "classical_lora":
-            self.adapter = ClassicalLoRAAdapter(hidden_size=hidden_size, rank=rank, alpha=alpha, dropout=dropout).to(QUANTUM_DEVICE)
+            self.adapter = ClassicalLoRAAdapter(hidden_size=hidden_size, rank=rank, alpha=alpha, dropout=dropout).to(self.adapter_device)
         elif adapter_mode == "classical_dvora":
-            self.adapter = ClassicalDVoRAAdapter(hidden_size=hidden_size, rank=rank, alpha=alpha, dropout=dropout).to(QUANTUM_DEVICE)
+            self.adapter = ClassicalDVoRAAdapter(hidden_size=hidden_size, rank=rank, alpha=alpha, dropout=dropout).to(self.adapter_device)
         elif adapter_mode == "hq_lora":
             self.adapter = HybridQuantumLoRAAdapter(
                 hidden_size=hidden_size,
@@ -120,7 +121,7 @@ class HybridQuantumRetriever(nn.Module):
                 ibm_fake_backend_name=ibm_fake_backend_name,
                 simulator_seed=simulator_seed,
             ).to(QUANTUM_DEVICE)
-        self.adapter = self.adapter.to(QUANTUM_DEVICE)
+        self.adapter = self.adapter.to(self.adapter_device)
 
     @staticmethod
     def pool_embeddings(hidden: torch.Tensor, attention_mask: torch.Tensor, pooling_mode: str) -> torch.Tensor:
@@ -188,13 +189,12 @@ class HybridQuantumRetriever(nn.Module):
         pooled = self.pool_embeddings(hidden_states, attention_mask, pooling_mode=self.pooling_mode,)
         return F.normalize(pooled, p=2, dim=-1,)
 
-    def adapt_embeddings(self, pooled: torch.Tensor,) -> torch.Tensor:
+    def adapt_embeddings(self, pooled: torch.Tensor) -> torch.Tensor:
         if self.uses_module_peft:
             raise RuntimeError("Cached embeddings cannot be used with module-level PEFT.")
-    
-        pooled = pooled.float().to(QUANTUM_DEVICE)
+        pooled = pooled.float().to(self.adapter_device)
         adapted = self.adapter(pooled)
-        return F.normalize(adapted, p=2, dim=-1,)
+        return F.normalize(adapted, p=2, dim=-1)
 
     def forward(self, texts: list[str], max_length: int | None = None,) -> torch.Tensor:
         return self.encode_texts(texts, max_length=max_length, is_query=False,)

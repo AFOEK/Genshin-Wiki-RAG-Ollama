@@ -304,7 +304,7 @@ quantum_peft:
   document_max_length: 320
   include_document_title: true
   auto_prepare: true
-  device: auto
+  device: cuda #cuda | cpu | auto
   batch_size: 16
 
 answer_style:
