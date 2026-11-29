@@ -8,7 +8,7 @@ faiss_path: data/faiss
 ollama: 
   base_url: http://localhost:11434
   embedding_model: snowflake-arctic-embed2:568m #snowflake-arctic-embed:xs | all-minilm:latest | snowflake-arctic-embed2:568m
-  qa_model: llama3.2:3b #llama3.2:3b | qwen3:8b | gemma4:12b | deepseek-r1:14b | qwen3.8:latest | qwen3.8:latest | gemma3:12b
+  qa_model: llama3.2:3b #llama3.2:3b | qwen3:8b | gemma4:12b | deepseek-r1:14b | qwen3.8:27b | qwen3.8:27b | gemma3:12b
   qa_timeout: 900
   timeout: 900
   connect_timeout: 15
@@ -51,7 +51,7 @@ faiss:
   hnsw_ef_search: 64
 
 neo4j:
-  enabled: true
+  enabled: false
   uri: "neo4j://localhost:7687"
   user: "neo4j"
   password_env: "NEO4J_PASSWORD"
@@ -172,8 +172,8 @@ unsupported_claim_detection:
   enabled: true
   action: repair
   fail_closed: true
-  model: qwen3.8:latest
-  repair_model: qwen3.8:latest
+  model: qwen3.8:27b
+  repair_model: qwen3.8:27b
 
   min_confidence: 0.85
   temperature: 0.0
@@ -190,7 +190,7 @@ unsupported_claim_detection:
 multi_hop:
   enabled: true
   mode: auto
-  model: qwen3.8:latest
+  model: qwen3.8:27b
   think: false
   timeout: 120
   min_words: 7
@@ -363,7 +363,7 @@ retrieval_test_creation:
   max_chars: 2500
   minimum_validation_confidence: 0.90
 
-  validator_model: qwen3.8:latest
+  validator_model: qwen3.8:27b
 
   draft_options:
     temperature: 0.15
@@ -383,8 +383,8 @@ dataset_creation:
   rejected_out: genshin_rejected.jsonl
 
   ollama_url: http://localhost:11434
-  draft_model: qwen3.8:latest  #llama3.2:3b | qwen3:8b | gemma3:12b | qwen3.8:latest
-  answer_model: qwen3.8:latest  #llama3.2:3b | qwen3:8b | gemma3:12b | deepseek-r1:14b | qwen3.8:latest
+  draft_model: qwen3.8:27b  #llama3.2:3b | qwen3:8b | gemma3:12b | qwen3.8:27b
+  answer_model: qwen3.8:27b  #llama3.2:3b | qwen3:8b | gemma3:12b | deepseek-r1:14b | qwen3.8:27b
   draft_think: false
   answer_think: true
   validator_think: false
@@ -416,7 +416,7 @@ dataset_creation:
   negative_text_chars: 1400
 
   validate_negatives: true
-  validator_model: qwen3.8:latest #llama3.2:3b | qwen3:8b | gemma3:12b | qwen3.8:latest
+  validator_model: qwen3.8:27b #llama3.2:3b | qwen3:8b | gemma3:12b | qwen3.8:27b
   negative_validation_confidence: 0.85
   negative_sft_per_positive: 5
 
