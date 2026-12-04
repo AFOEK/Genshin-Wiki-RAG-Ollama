@@ -106,5 +106,9 @@ dependencies:
       - sentence-transformers
       - turbovec
       - pennylane
+      - qiskit
+      - qiskit-aer-gpu
       - pennylane-lightning
       - DrissionPage
+      - seaborn
+      - scipy
