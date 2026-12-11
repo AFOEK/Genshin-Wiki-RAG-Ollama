@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 from pathlib import Path
 
 from core.db import connect, ensure_db
+from core.config import load_config
 from core.embed import embed
 from core.embedding_workspace import activate_hq_workspace
 from core.paths import resolve_db_path
@@ -55,6 +56,9 @@ def main():
         ap = argparse.ArgumentParser()
         ap.add_argument("--DB_CRAWL", default="True")
         ap.add_argument("--DB_AUDIT", default="True")
+        ap.add_argument("--DB_REPAIR", default="True")
+        ap.add_argument("--PROFILE", default=None, choices=["hpc", "rpi5", "default"])
+        ap.add_argument("--CONFIG", default=None)
         ap.add_argument("--EMBED_ONLY", default="False")
         ap.add_argument("--FAISS_MIGRATE", default="False")
         ap.add_argument("--FAISS_AUDIT", default="False")
@@ -65,7 +69,6 @@ def main():
         ap.add_argument("--SPLADE_MIGRATE", default="False",)
         ap.add_argument("--SPLADE_OVERWRITE", default="False")
         ap.add_argument("--SPLADE_LIMIT", type=int, default=None)
-        ap.add_argument("--DB_REPAIR", default="False")
         ap.add_argument("--FTS_SYNC", default="False")
         ap.add_argument("--FTS_INIT", default="False")
         ap.add_argument("--FTS_REBUILD", default="False")
@@ -101,8 +104,7 @@ def main():
         graph_force = parse_bool(args.GRAPH_FORCE)
         graph_prune = parse_bool(args.GRAPH_PRUNE)
 
-        with open("rag/config.yaml") as f:
-            cfg = yaml.safe_load(f)
+        cfg = load_config(profile=args.PROFILE, config_path=args.CONFIG)
 
         setup_logging(
             cfg.get("logging", {}).get("file"),

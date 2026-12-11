@@ -1,0 +1,92 @@
+storage:
+  primary_root: /mnt/ssd/genshin_rag
+  secondary_root: $HOME/genshin_rag
+
+runtime:
+  embedding_provider: ollama
+  qa_provider: ollama
+  accelerator: cpu
+
+ollama:
+  base_url: http://localhost:11434
+  embedding_model: all-minilm:latest
+  qa_model: llama3.2:3b
+  qa_num_ctx: 4096
+  qa_num_predict: 512
+  embed_keep_alive: "10m"
+
+llamacpp:
+  n_gpu_layers: 0
+
+quantum_peft:
+  device: cpu
+  batch_size: 2
+  auto_prepare: false
+
+embedding_workspace:
+  enabled: false
+  build_turbovec: false
+
+crawler:
+  default_workers: 2
+  max_concurrent_requests: 4
+
+threading:
+  embed_workers: 1
+  embed_batch_size: 8
+  embed_batch_wait_ms: 500
+  embed_queue_size: 128
+  document_queue_size: 128
+
+fts5:
+  batch_size: 1000
+
+turbovec:
+  batch_size: 512
+  calibration_size: 10000
+
+splade:
+  enabled: false
+  device: cpu
+  batch_size: 4
+
+neo4j:
+  enabled: false
+
+reranker:
+  mode: feature
+  cross_encoder_top_n: 16
+  cross_encoder_batch_size: 2
+
+query_decomposition:
+  enabled: false
+
+query_expansion:
+  enabled: false
+
+multi_hop:
+  enabled: false
+
+hyde:
+  enabled: false
+
+unsupported_claim_detection:
+  enabled: false
+
+retrieval_cache:
+  max_entries: 20000
+
+internet_validation:
+  enabled: false
+  ollama_num_thread: 4
+
+source_overrides:
+  genshin_wiki:
+    crawl_workers: 2
+  game8:
+    crawl_workers: 2
+  genshin_gg:
+    crawl_workers: 2
+
+logging:
+  file: rag/logs/rpi5.log

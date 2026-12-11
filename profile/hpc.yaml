@@ -1,0 +1,83 @@
+storage:
+  primary_root: ${SCRATCH}/genshin_rag
+  secondary_root: ${HOME}/genshin_rag
+
+runtime:
+  embedding_provider: quantum_peft
+  accelerator: cpu
+  faiss_expected_model: runtime
+  faiss_model_mismatch: error
+
+quantum_peft:
+  device: auto
+  batch_size: 64
+  auto_prepare: false
+
+embedding_workspace:
+  enabled: false
+  build_turbovec: false
+  snapshot_mode: full
+
+crawler:
+  default_workers: 4
+  max_concurrent_requests: 8
+
+threading:
+  embed_workers: 1
+  embed_batch_size: 128
+  embed_batch_wait_ms: 100
+  embed_queue_size: 4096
+  document_queue_size: 4096
+
+fts5:
+  batch_size: 8000
+
+faiss:
+  index_mode: flat_ip
+  metric: cosine
+
+turbovec:
+  batch_size: 8192
+  calibration_size: 50000
+  model_source: runtime
+  model_mismatch: error
+
+splade:
+  device: auto
+  batch_size: 128
+
+neo4j:
+  enabled: false
+
+retrieval_cache:
+  enabled: false
+
+query_decomposition:
+  enabled: false
+
+query_expansion:
+  enabled: false
+
+multi_hop:
+  enabled: false
+
+hyde:
+  enabled: false
+
+internet_validation:
+  enabled: false
+
+dataset_creation:
+  workers: 1
+  max_inflight: 1
+
+source_overrides:
+  genshin_wiki:
+    crawl_workers: 4
+  game8:
+    crawl_workers: 2
+  genshin_gg:
+    crawl_workers: 2
+
+logging:
+  file: null

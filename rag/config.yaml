@@ -33,7 +33,7 @@ llamacpp:
   n_gpu_layers: 99
 
 embedding_workspace:
-  enabled: true
+  enabled: false
   build_turbovec: false
   snapshot_mode: full
 
@@ -296,15 +296,17 @@ runtime:
   faiss_expected_model: kaggle # kaggle | runtime | ollama | llamacpp
 
 quantum_peft:
-  model_dir: rag/data/models/hq_lora_pooled_seed_42 #Change to the appropiate model name / path
+  model_dir: data/models/hq_lora_pooled_seed_42 #Change to the appropiate model name / path
   model_id: genshin-hq-lora-ideal-seed42  #Change to the appropiate model name / path
   weight_kind: adapter
+
   max_length: 256
   query_max_length: 80
   document_max_length: 320
   include_document_title: true
-  auto_prepare: true
-  device: cuda #cuda | cpu | auto
+
+  auto_prepare: false
+  device: auto #cuda | cpu | auto
   batch_size: 16
 
 answer_style:
@@ -736,7 +738,7 @@ dataset_split:
 pipeline:
   chunk_size: 2500
   chunk_overlap: 1500
-  max_embed_chars: 450
+  max_embed_chars: 2500
   min_embed_chars: 100
   archive_raw: true
 
