@@ -1,22 +1,16 @@
 import sqlite3
 import logging
-import argparse
-import yaml
 import hashlib
 import json
-import inspect
-import re
+import spacy
 
-from dotenv import load_dotenv
 from pathlib import Path
 
 from .utils_graph import entity_key
-from .extractor import extract_graph_from_chunk
-from .neo4j_client import Neo4jClient
-from .schema import ensure_schema
+from .extractor import GraphExtractor, extract_graph_from_chunk
+from .ontology import ALLOWED_RELATION_TYPE_SET
+from .entity_catalog import catalog_path
 from .prefilter import cheap_graph_filter
-from core.paths import resolve_db_path
-from utils.logging_setup import setup_logging
 
 log = logging.getLogger(__name__)
 
@@ -39,32 +33,33 @@ def file_sha256(path: Path) -> str:
             h.update(block)
     return h.hexdigest()
 
-def graph_extractor_signature(cfg: dict) -> str:
-    ncfg=cfg.get("neo4j",{}) or {}
-    graph_dir=Path(__file__).resolve().parent
-
-    payload={
-        "extractor_sha256":file_sha256(graph_dir/"extractor.py"),
-        "prefilter_sha256":file_sha256(graph_dir/"prefilter.py"),
-        "utils_sha256":file_sha256(graph_dir/"utils_graph.py"),
-        "schema_sha256":file_sha256(graph_dir/"schema.py"),
-        "prepare_extraction_sha256":hashlib.sha256(inspect.getsource(prepare_graph_extraction).encode("utf-8")).hexdigest(),
-        "primary_model":str(ncfg.get("extraction_model","qwen3.5:9b")),
-        "fallback_model":str(ncfg.get("fallback_model","qwen3.8:27b")),
-        "temperature":float(ncfg.get("extraction_temperature",0.0)),
-        "min_confidence":float(ncfg.get("min_relation_confidence",0.85)),
-        "prefilter":ncfg.get("prefilter",{}),
-        "fallback_on_empty":bool(ncfg.get("fallback_on_empty",True)),
-        "fallback_min_score":int(ncfg.get("fallback_min_score",3)),
-        "source":str(ncfg.get("source", "genshin_wiki")),
-    }
-
-    raw=json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",",":"),
+def graph_extractor_signature(cfg: dict, engine: GraphExtractor) -> str:
+    ncfg = cfg.get("neo4j", {}) or {}
+    graph_dir = Path(__file__).resolve().parent
+    files = (
+        "extractor.py",
+        "ontology.py",
+        "nlp_pipeline.py",
+        "entity_catalog.py",
+        "relation_rules.py",
+        "validator.py",
+        "utils_graph.py",
+        "prefilter.py",
+        "schema.py",
+        "build_graph.py",
     )
+    payload = {
+        "extraction_method": engine.method,
+        "spacy_version": spacy.__version__,
+        "nlp_model": engine.nlp.meta.get("name"),
+        "nlp_model_version": engine.nlp.meta.get("version"),
+        "file_hashes": {name: file_sha256(graph_dir / name) for name in files},
+        "catalog_sha256": file_sha256(catalog_path(cfg)),
+        "min_confidence": engine.min_confidence,
+        "prefilter": ncfg.get("prefilter", {}),
+        "source": "genshin_wiki",
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def batched_rows(rows, batch_size: int):
@@ -101,11 +96,9 @@ def get_graph_chunk_states(client, chunk_ids: list[int]) -> dict[int, dict]:
 
 def prepare_graph_extraction(extraction: dict) -> tuple[list[dict], list[dict]]:
     entities_by_key={}
-
     for entity in extraction.get("entities",[]):
         name=str(entity.get("name") or "").strip()
         key=entity_key(name)
-
         if not key:
             continue
 
@@ -117,7 +110,6 @@ def prepare_graph_extraction(extraction: dict) -> tuple[list[dict], list[dict]]:
         ]
 
         existing=entities_by_key.get(key)
-
         if existing is None:
             entities_by_key[key]={
                 "key":key,
@@ -129,19 +121,26 @@ def prepare_graph_extraction(extraction: dict) -> tuple[list[dict], list[dict]]:
             existing["type"]=entity_type
 
     relationships=[]
-
     for relationship in extraction.get("relationships",[]):
         source=str(relationship.get("source") or "").strip()
         target=str(relationship.get("target") or "").strip()
         source_key=entity_key(source)
         target_key=entity_key(target)
-
         if not source_key or not target_key:
             continue
         if source_key==target_key:
             continue
 
-        relation_type=str(relationship.get("type") or "RELATED_TO").strip().upper().replace(" ", "_")
+        relation_type = str(relationship.get("type") or "").strip().upper().replace(" ", "_")
+
+        if relation_type not in ALLOWED_RELATION_TYPE_SET:
+            continue
+
+        if source_key not in entities_by_key:
+            continue
+
+        if target_key not in entities_by_key:
+            continue
 
         try:
             confidence=float(relationship.get("confidence",0.0))
@@ -149,17 +148,20 @@ def prepare_graph_extraction(extraction: dict) -> tuple[list[dict], list[dict]]:
             confidence=0.0
 
         relationships.append({
-            "source_key":source_key,
-            "target_key":target_key,
-            "relation_type":relation_type,
-            "confidence":max(0.0,min(1.0,confidence)),
+            "source_key": source_key,
+            "target_key": target_key,
+            "relation_type": relation_type,
+            "confidence": max(0.0, min(1.0, confidence)),
+            "rule_id": relationship.get("rule_id", ""),
+            "evidence_text": relationship.get("evidence_text", ""),
+            "start_char": relationship.get("start_char"),
+            "end_char": relationship.get("end_char"),
         })
 
     return list(entities_by_key.values()),relationships
 
 def replace_graph_chunk(client, row:dict, extraction:dict, *, content_hash:str, extractor_signature:str) -> None:
     entities, relationships=prepare_graph_extraction(extraction)
-
     client.query("""
         MERGE (d:Document {doc_id:$doc_id})
         SET d.title=$title,
@@ -190,18 +192,9 @@ def replace_graph_chunk(client, row:dict, extraction:dict, *, content_hash:str, 
 
             MERGE (e:Entity {key:entity.key})
 
-            ON CREATE SET
-                e.name=entity.name,
-                e.type=entity.type,
-                e.aliases=entity.aliases
-
-            ON MATCH SET
-                e.name=coalesce(e.name,entity.name),
-                e.type=CASE
-                    WHEN e.type IS NULL OR e.type='unknown'
-                    THEN entity.type
-                    ELSE e.type
-                END
+            SET e.name = entity.name,
+                e.type = entity.type,
+                e.aliases = entity.aliases
 
             MERGE (e)-[:MENTIONED_IN]->(c)
         }
@@ -217,8 +210,13 @@ def replace_graph_chunk(client, row:dict, extraction:dict, *, content_hash:str, 
                 evidence_chunk_id:$chunk_id
             }]->(b)
 
-            SET r.confidence=relation.confidence,
-                r.source=$source
+            SET r.confidence = relation.confidence,
+                r.source = $source,
+                r.rule_id = relation.rule_id,
+                r.evidence_text = relation.evidence_text,
+                r.start_char = relation.start_char,
+                r.end_char = relation.end_char,
+                r.extractor_signature = $extractor_signature
         }
 
         SET c.content_hash=$content_hash,
@@ -341,11 +339,17 @@ def upsert_relationship(client, source: str, target: str, relation_type: str, ch
     chunk_id=int(chunk_id),
     confidence=float(confidence))
 
-
-def process_graph_chunk(cfg, client, row, *, content_hash, extractor_signature, filter_score=0, filter_groups):
-    extraction=extract_graph_from_chunk(cfg, title=str(row["title"]), text=str(row["text"]), filter_score=filter_score, filter_groups=filter_groups,)
+def process_graph_chunk(cfg, client, row, *, engine: GraphExtractor, content_hash, extractor_signature, filter_score=0, filter_groups):
+    extraction = extract_graph_from_chunk(cfg, title=str(row["title"]), text=str(row["text"]), filter_score=filter_score, filter_groups=filter_groups, engine=engine,)
     replace_graph_chunk(client, row, extraction, content_hash=content_hash, extractor_signature=extractor_signature,)
     return extraction
+
+def extract_pending_batch(engine: GraphExtractor, pending: list[dict], *, batch_size: int, workers: int):
+    texts = [str(item["row"]["text"] or "") for item in pending]
+    results = list(engine.extract_batch(texts, batch_size=batch_size, workers=workers,))
+    if len(results) != len(pending):
+        raise RuntimeError("NLP batch output count mismatch")
+    return results
 
 def delete_graph_chunks(client, chunk_ids:list[int]) -> None:
     if not chunk_ids:
@@ -405,13 +409,29 @@ def set_pipeline_meta(conn: sqlite3.Connection, namespace: str, key: str, value:
     conn.commit()
 
 def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool = False, prune: bool = True) -> None:
+    if limit is not None and limit < 1:
+        raise ValueError("Graph limit must be positive")
+
+    conn.row_factory = sqlite3.Row
+    ncfg = cfg.get("neo4j", {}) or {}
+    batch_size = int(ncfg.get("sync_batch_size", 500))
+    nlp_cfg = ncfg.get("nlp", {}) or {}
+    nlp_batch_size = int(nlp_cfg.get("batch_size", 128))
+    nlp_workers = int(nlp_cfg.get("workers", 1))
+    if nlp_batch_size < 1:
+        raise ValueError("NLP batch size must be positive")
+    if nlp_workers < 1:
+        raise ValueError("NLP workers must be positive")
+    if batch_size < 1:
+        raise ValueError("Graph sync batch size must be positive")
+
     ensure_pipeline_meta_table(conn)
-    ncfg=cfg.get("neo4j",{}) or {}
-    prefilter_cfg=ncfg.get("prefilter", {}) or {}
-    prefilter_enabled=bool(prefilter_cfg.get("enabled", True))
-    prefilter_min_score=int(prefilter_cfg.get("min_score", 2))
-    batch_size=int(ncfg.get("sync_batch_size", 500))
-    extractor_sig=graph_extractor_signature(cfg)
+    engine = GraphExtractor(cfg)
+    log.info("[GRAPH] method=%s catalog_entities=%d", engine.method, len(engine.catalog),)
+    prefilter_cfg = ncfg.get("prefilter", {}) or {}
+    prefilter_enabled = bool(prefilter_cfg.get("enabled", False))
+    prefilter_min_score = int(prefilter_cfg.get("min_score", 2))
+    extractor_sig = graph_extractor_signature(cfg, engine)
     previous_sig=get_pipeline_meta(conn, "neo4j", "extractor_signature")
     if previous_sig is None:
         log.info("[GRAPH] initial extractor signature=%s", extractor_sig[:12])
@@ -428,9 +448,9 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
     ineligible=0
     removed_ineligible=0
     failed=0
-    stop=False
 
     for batch in batched_rows(iter_genshin_wiki_chunks(conn), batch_size):
+        pending = []
         chunk_ids=[int(row["chunk_id"]) for row in batch]
         existing_states=get_graph_chunk_states(client, chunk_ids)
         for row in batch:
@@ -440,15 +460,15 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
             content_hash=graph_source_hash(row)
             state=existing_states.get(chunk_id)
             filter_result=cheap_graph_filter(text, title=str(row["title"]), min_score=prefilter_min_score)
+            if prefilter_enabled:
+                filter_result = cheap_graph_filter(text, title=str(row["title"]), min_score=prefilter_min_score,)
+                if not filter_result.eligible:
+                    ineligible += 1
+                    if state is not None:
+                        delete_graph_chunks(client, [chunk_id])
+                        removed_ineligible += 1
 
-            if prefilter_enabled and not filter_result.eligible:
-                ineligible+=1
-                if state is not None:
-                    delete_graph_chunks(client,[chunk_id])
-                    removed_ineligible+=1
-
-                log.debug("[GRAPH] skipped chunk=%s score=%d groups=%s", chunk_id, filter_result.score, filter_result.groups,)
-                continue
+                    continue
 
             log.debug("[GRAPH] eligible chunk=%s score=%d groups=%s hits=%s", chunk_id, filter_result.score, filter_result.groups, filter_result.hits,)
 
@@ -461,32 +481,84 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
                 unchanged+=1
                 continue
 
-            try:
-                extraction=process_graph_chunk(cfg, client, row, content_hash=content_hash, extractor_signature=extractor_sig, filter_score=filter_result.score, filter_groups=filter_result.groups)
-            except Exception:
-                failed+=1
-                log.exception("[GRAPH] failed chunk_id=%s title=%r", chunk_id, row["title"])
+            pending.append({
+                "row": row,
+                "content_hash": content_hash,
+            })
+
+            if limit is not None:
+                if processed + len(pending) >= limit:
+                    break
+
+        if not pending:
+            continue
+
+        try:
+            extractions = extract_pending_batch(
+                engine,
+                pending,
+                batch_size=nlp_batch_size,
+                workers=nlp_workers,
+            )
+
+        except Exception:
+            log.exception(
+                "[GRAPH] NLP batch failed; retrying individually"
+            )
+
+            extractions = []
+
+            for item in pending:
+                try:
+                    extraction = engine.extract(
+                        str(item["row"]["text"] or "")
+                    )
+
+                except Exception:
+                    log.exception(
+                        "[GRAPH] extraction failed chunk=%s",
+                        item["row"]["chunk_id"],
+                    )
+                    extraction = None
+
+                extractions.append(extraction)
+
+        # Stage 3: Synchronize results with Neo4j
+        for item, extraction in zip(pending, extractions, strict=True,):
+            row = item["row"]
+            if extraction is None:
+                failed += 1
                 continue
 
-            processed+=1
-            log.info("[GRAPH] updated chunk=%s title=%r entities=%d relationships=%d", chunk_id, row["title"], len(extraction["entities"]), len(extraction["relationships"]))
-            if limit is not None and processed >= limit:
-                stop=True
-                break
+            try:
+                replace_graph_chunk(client, row, extraction, content_hash=item["content_hash"], extractor_signature=extractor_sig,)
+            except Exception:
+                failed += 1
+                log.exception("[GRAPH] Neo4j write failed chunk=%s", row["chunk_id"],)
+                continue
 
-        if stop:
+            processed += 1
+            log.debug("[GRAPH] updated chunk=%s entities=%d relationships=%d", row["chunk_id"], len(extraction["entities"]), len(extraction["relationships"]),)
+
+        log.info("[GRAPH] progress scanned=%d updated=%d unchanged=%d failed=%d", scanned, processed, unchanged, failed,)
+        if limit is not None and processed >= limit:
             break
 
     stale_removed=0
-    if prune and limit is None:
+    if prune and limit is None and failed == 0:
         stale_removed=prune_stale_graph_chunks(conn, client, batch_size=batch_size)
         prune_graph_orphans(client)
+    elif prune and failed > 0:
+        log.warning("[GRAPH] pruning skipped due to extraction failed")
     elif prune and limit is not None:
         log.info("[GRAPH] stale pruning skipped because this is a limited test run")
 
     if limit is None and failed==0:
         set_pipeline_meta(conn, "neo4j", "extractor_signature", extractor_sig)
-        set_pipeline_meta(conn, "neo4j", "extraction_model", str(ncfg.get("extraction_model", "qwen3.6:27b")))
+        set_pipeline_meta(conn, "neo4j", "extraction_method", engine.method,)
+        set_pipeline_meta(conn, "neo4j", "nlp_model", str(engine.nlp.meta.get("name", "unknown")),)
+        set_pipeline_meta(conn, "neo4j", "nlp_model_version", str(engine.nlp.meta.get("version", "unknown")),)
+        set_pipeline_meta(conn, "neo4j", "spacy_version", spacy.__version__,)
         set_pipeline_meta(conn, "neo4j", "sync_status", "success")
         log.info("[GRAPH] full synchronization committed signature=%s", extractor_sig[:12])
     elif limit is not None:

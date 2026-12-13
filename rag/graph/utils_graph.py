@@ -8,7 +8,7 @@ log = logging.getLogger(__name__)
 
 def entity_key(name: str) -> str:
     value = unicodedata.normalize("NFKC", name)
-    value = value.casefold().strip()
-    value = re.sub(r"\s+", " ", value)
+    value = value.casefold()
     value = re.sub(r"[^\w\s'-]", " ", value)
-    return value
+    value = re.sub(r"\s+", " ", value)
+    return value.strip()

@@ -1,0 +1,51 @@
+entities:
+  - name: Venti
+    type: character
+    aliases:
+      - Barbatos
+
+  - name: Zhongli
+    type: character
+    aliases:
+      - Morax
+      - Rex Lapis
+
+  - name: Albedo
+    type: character
+    aliases: []
+
+  - name: Rhinedottir
+    type: character
+    aliases: []
+
+  - name: Jean
+    type: character
+    aliases: []
+
+  - name: Barbara
+    type: character
+    aliases: []
+
+  - name: Knights of Favonius
+    type: organization
+    aliases: []
+
+  - name: Mondstadt
+    type: region
+    aliases: []
+
+  - name: Windrise
+    type: location
+    aliases: []
+
+  - name: Anemo
+    type: element
+    aliases: []
+
+  - name: Geo
+    type: element
+    aliases: []
+
+  - name: Bow
+    type: weapon_type
+    aliases: []
