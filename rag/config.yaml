@@ -66,10 +66,14 @@ neo4j:
   nlp:
     model: en_core_web_sm
     batch_size: 128
+    device: auto
     workers: 1
 
   entity_catalog:
-    path: entities.yaml
+    auto_build: true
+    seed_path: entities.yaml
+    path: entities.generated.yaml
+    audit_path: entities.audit.jsonl
 
   prefilter:
     enabled: false

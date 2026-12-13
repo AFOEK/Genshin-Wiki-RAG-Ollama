@@ -5,6 +5,7 @@ import threading
 import argparse
 
 from dotenv import load_dotenv
+from copy import deepcopy
 from pathlib import Path
 
 from core.db import connect, ensure_db
@@ -19,6 +20,7 @@ from core.turbovec import build_turbovec_from_sqlite
 from core.splade import build_splade_from_sqlite
 
 from graph.build_graph import build_graph
+from graph.build_entity_catalog import build_entity_catalog
 from graph.neo4j_client import Neo4jClient
 from graph.schema import ensure_schema
 
@@ -117,6 +119,9 @@ def main():
         ensure_db(str(db_path))
         log.info("[INFO] Database init at %s", db_path)
 
+        canonical_db_path = db_path
+        graph_base_cfg = deepcopy(cfg)
+
         if do_embed_only:
             from core.embed import normalize_backend_name
             runtime = cfg.setdefault("runtime", {})
@@ -137,8 +142,30 @@ def main():
                 logging.getLogger(__name__).warning("[Custom_Embedding] Disabling crawl for the embedding snapshot. Crawl into the canonical database separately.")
                 do_crawl = False
 
-        cfg = activate_hq_workspace(cfg)
-        log.info("[INFO] Activating Hybrid Quantum Workspaces")
+        graph_only = do_graph_sync and not any((
+            do_crawl,
+            do_db_audit,
+            do_db_repair,
+            do_embed_only,
+            do_faiss_migrate,
+            do_faiss_audit,
+            do_turbovec_migrate,
+            do_turbovec_audit,
+            do_splade_migrate,
+            do_fts_sync,
+            do_fts_init,
+            do_fts_rebuild,
+            do_parent_sync,
+            do_parent_init,
+            do_parent_rebuild,
+        ))
+        
+        if not graph_only:
+            cfg = activate_hq_workspace(cfg)
+            log.info("[INFO] Embedding workspace activation completed")
+        else:
+            log.info("[GRAPH] Graph-only execution; skipping embedding workspace")
+
         if cfg.get("_hq_workspace_active"):
             log.info("[INFO] Hybrid Quantum Workspace enabled, turning off auto crawl and database repairs")
             do_crawl = False
@@ -408,27 +435,35 @@ def main():
             log.info("[TURBOVEC_AUDIT] TurboVec integrity OK, index_total=%d sqlite_active=%d dims=%d", trep.index_total, trep.sqlite_active_embeds, trep.dims)
 
         if do_graph_sync:
-            graph_cfg=cfg.get("neo4j",{}) or {}
-            if not parse_bool(graph_cfg.get("enabled",False)):
+            graph_cfg = graph_base_cfg.get("neo4j", {}) or {}
+            catalog_cfg = graph_cfg.get("entity_catalog", {}) or {}
+            if not parse_bool(graph_cfg.get("enabled", False)):
                 log.warning("[GRAPH] GRAPH_SYNC requested but neo4j.enabled=False; skipping")
+
             else:
-                log.info("[GRAPH] incremental Neo4j synchronization starting force=%s prune=%s limit=%s", graph_force, graph_prune, args.GRAPH_LIMIT)
-                conn = connect(str(db_path))
+                log.info("[GRAPH] synchronization starting force=%s prune=%s limit=%s", graph_force, graph_prune, args.GRAPH_LIMIT,)
+                conn = connect(str(canonical_db_path))
                 client = None
                 try:
-                    client = Neo4jClient(cfg)
+                    if parse_bool(catalog_cfg.get("auto_build", False)):
+                        log.info("[CATALOG] Entity catalog generation starting")
+                        catalog_summary = build_entity_catalog(graph_base_cfg, conn,)
+                        log.info("[CATALOG] seeds=%d new=%d total=%d", catalog_summary["seed_entities"], catalog_summary["new_entities"], catalog_summary["total_entities"],)
+
+                    client = Neo4jClient(graph_base_cfg)
                     ensure_schema(client)
-                    build_graph(cfg, conn, client, limit=args.GRAPH_LIMIT, force=graph_force, prune=graph_prune)
-                    log.info("[GRAPH] incremental Neo4j synchronization completed")
+                    build_graph(graph_base_cfg, conn, client, limit=args.GRAPH_LIMIT, force=graph_force, prune=graph_prune,)
+                    log.info("[GRAPH] synchronization completed")
                 except Exception:
-                    log.exception("[GRAPH] Neo4j synchronization failed")
+                    log.exception("[GRAPH] synchronization failed")
                     raise
                 finally:
-                    conn.close()
-                    if client is not None:
-                        client.close()
+                    try:
+                        if client is not None:
+                            client.close()
+                    finally:
+                        conn.close()
 
-        
         log.info("[ALL] DONE!")
     except KeyboardInterrupt:
         log.error("[ALL] Ctrl+C received, shutting down...", flush=True)

@@ -1,12 +1,21 @@
 import spacy
 
-def create_nlp(method: str, model: str = "en_core_web_sm"):
+def create_nlp(method: str, model: str = "en_core_web_sm", device: str = "cpu"):
+    if device == "cuda":
+        spacy.require_gpu()
+    elif device == "auto":
+        spacy.prefer_gpu()
+    elif device == "cpu":
+        spacy.require_cpu()
+    else:
+        raise ValueError(f"Unsupported NLP device: {device}")
+
     if method == "symbolic":
         nlp = spacy.blank("en")
         nlp.add_pipe("sentencizer")
     elif method == "hybrid_nlp":
-        nlp = spacy.load(model, exclude=["ner"])
+        nlp = spacy.load(model, exclude=["ner"],)
     else:
-        raise ValueError(f"Unknown NLP method: {method}")
+        raise ValueError(f"Unsupported extraction method: {method}")
 
     return nlp
