@@ -6,6 +6,8 @@ import re
 import json
 import hashlib
 import yaml
+import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -16,6 +18,12 @@ from difflib import SequenceMatcher
 from .types import RetrievalResult
 
 from core.embedding_workspace import activate_hq_workspace
+
+project_root = Path(__file__).resolve().parents[2]
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+
+from fine_tune.train_embedding import configure_finetune_embedding
 
 log = logging.getLogger(__name__)
 
@@ -1061,9 +1069,13 @@ def filter_by_intent_source(conn: sqlite3.Connection, chunk_ids: list[int], inte
     
     return result
 
-def load_cfg(path: str = "rag/config.yaml") -> dict:
+def load_cfg(path: str = "rag/config.yaml", *, backend: str | None = None, finetune_mode: str | None = None) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+
+    if backend == "finetune":
+        mode = (finetune_mode or cfg.get("peft", {}).get("mode", "lora"))
+        cfg = configure_finetune_embedding(cfg, mode)
 
     return activate_hq_workspace(cfg)
     

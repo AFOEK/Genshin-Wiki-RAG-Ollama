@@ -3,6 +3,7 @@ import logging
 import queue
 import threading
 import argparse
+import sys
 
 from dotenv import load_dotenv
 from copy import deepcopy
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from core.db import connect, ensure_db
 from core.config import load_config
-from core.embed import embed
+from core.embed import embed, normalize_backend_name
 from core.embedding_workspace import activate_hq_workspace
 from core.paths import resolve_db_path
 from core.faiss import build_faiss_from_sqlite
@@ -35,6 +36,12 @@ from adapters.kqm import load_kqm_tcl_docs
 from adapters.wiki import load_fandom_docs
 from adapters.html import crawl_site, crawl_with_browser
 
+project_root = Path(__file__).resolve().parent.parent
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+
+from fine_tune.train_embedding import train_embedding, configure_finetune_embedding, normalize_mode,     
+
 def parse_bool(x: str) -> bool:
     return str(x).strip().lower() in ("1", "true", "yes", "y", "on")
 
@@ -52,7 +59,6 @@ def merge_regex(global_pat: str | None, source_pat: str | None) -> str | None:
 
 def main():
     try:
-        project_root = Path(__file__).resolve().parent.parent
         load_dotenv(project_root / ".env")
 
         ap = argparse.ArgumentParser()
@@ -81,6 +87,9 @@ def main():
         ap.add_argument("--GRAPH_FORCE", default="False")
         ap.add_argument("--GRAPH_PRUNE", default="True")
         ap.add_argument("--GRAPH_LIMIT", type=int, default=None)
+        ap.add_argument("--FINETUNE_MODE", type=str.lower, choices=["lora", "dvora"], default=None,)
+        ap.add_argument("--FINETUNE_EMBED", default="False",)
+        ap.add_argument("--USE_FINETUNE_MODEL", default="False",)
         ap.add_argument("--BACKEND", default=None, choices=["ollama", "llamacpp", "llama.cpp", "quantum_peft"])
         args = ap.parse_args()
 
@@ -105,6 +114,8 @@ def main():
         do_graph_sync = parse_bool(args.GRAPH_SYNC)
         graph_force = parse_bool(args.GRAPH_FORCE)
         graph_prune = parse_bool(args.GRAPH_PRUNE)
+        do_finetune_embed = parse_bool(args.FINETUNE_EMBED)
+        use_finetune_model = parse_bool(args.USE_FINETUNE_MODEL)
 
         cfg = load_config(profile=args.PROFILE, config_path=args.CONFIG)
 
@@ -122,8 +133,29 @@ def main():
         canonical_db_path = db_path
         graph_base_cfg = deepcopy(cfg)
 
+        if do_finetune_embed or use_finetune_model:
+            if args.BACKEND is not None:
+                raise ValueError("Do not combine BACKEND with fine-tuned embeddings")
+
+            if do_embed_only:
+                raise ValueError("Do not combine EMBED_ONLY with FINETUNE flags")
+
+            mode = normalize_mode(args.FINETUNE_MODE or cfg.get("peft", {}).get("mode", "lora"))
+
+            if do_finetune_embed:
+                log.info("[FINETUNE] Training embedding mode=%s", mode,)
+                train_embedding(cfg, mode)
+
+            if use_finetune_model:
+                log.info("[FINETUNE] Activating mode=%s", mode,)
+                finetune_cfg = configure_finetune_embedding(cfg, mode,)
+                workspace_cfg = activate_hq_workspace(finetune_cfg)
+                log.info("[FINETUNE] Workspace=%s", workspace_cfg["db_path"],)
+
+            log.info("[FINETUNE] Completed")
+            return
+
         if do_embed_only:
-            from core.embed import normalize_backend_name
             runtime = cfg.setdefault("runtime", {})
             provider = normalize_backend_name(args.BACKEND or runtime.get("embedding_provider", "ollama"))
             runtime["embedding_provider"] = provider
