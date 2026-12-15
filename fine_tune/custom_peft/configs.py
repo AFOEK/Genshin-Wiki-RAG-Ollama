@@ -9,7 +9,6 @@ DATASET_MODE = "genshin"  # "genshin" or "wikiqa"
 GENSHIN_SOURCE_TRAIN_PATH = "/home/fmontalfu/kaggle/input/datasets/afoek88/genshin-impact-peft-dataset/genshin_lora_train.jsonl"
 GENSHIN_SOURCE_VALIDATION_PATH = "/home/fmontalfu/kaggle/input/datasets/afoek88/genshin-impact-peft-dataset/genshin_lora_val.jsonl"
 GENSHIN_RETRIEVAL_DIR = Path("/home/fmontalfu/kaggle/working/genshin_retrieval")
-GENSHIN_RETRIEVAL_DIR.mkdir(parents=True, exist_ok=True)
 GENSHIN_TRAIN_PATH = str(GENSHIN_RETRIEVAL_DIR / "train.jsonl")
 GENSHIN_VALIDATION_PATH = str(GENSHIN_RETRIEVAL_DIR / "validation.jsonl")
 REBUILD_GENSHIN_RETRIEVAL = False
