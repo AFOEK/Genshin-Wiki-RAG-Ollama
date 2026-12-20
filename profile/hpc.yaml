@@ -4,9 +4,20 @@ storage:
 
 runtime:
   embedding_provider: quantum_peft
-  accelerator: cpu
+  accelerator: auto
+
+  cpu_threads: auto
+  torch_threads: auto
+  torch_interop_threads: 2
+
   faiss_expected_model: runtime
   faiss_model_mismatch: error
+
+ollama:
+  qa_num_thread: null
+  qa_num_gpu: null
+  qa_num_ctx: 32768
+  qa_num_predict: 4096
 
 quantum_peft:
   device: auto
@@ -33,51 +44,157 @@ fts5:
   batch_size: 8000
 
 faiss:
-  index_mode: flat_ip
+  index_mode: hnsw
   metric: cosine
+  threads: auto
+  batch_size: 20000
+  add_batch_size: 5000
+
+  nlist: 8192
+  nprobe: 128
+
+  hnsw_m: 48
+  hnsw_ef_construction: 400
+  hnsw_ef_search: 1024
 
 turbovec:
+  bit_width: 4
   batch_size: 8192
-  calibration_size: 50000
+  calibration_size: 100000
+  candidate_k: 600
   model_source: runtime
   model_mismatch: error
 
 splade:
+  enabled: true
   device: auto
+  precision: fp16
   batch_size: 128
+  max_length: 512
+  max_active_dims: 512
+  encode_block_size: 1024
+  shard_size: 100000
+  candidate_k: 500
+  rrf_weight: 0.75
 
 neo4j:
   enabled: false
+  sync_batch_size: 2000
 
-retrieval_cache:
-  enabled: false
+  nlp:
+    model: en_core_web_trf
+    device: auto
+    batch_size: 16
+    workers: 1
+
+  candidate_k: 400
+  max_hops: 2
+
+retrieval:
+  default_retriever: hybrid
+  candidate_k: 800
+  deep_candidate_multiplier: 3
+  dedup_max_per_doc: 4
+
+reranker:
+  mode: cross_encoder
+  cross_encoder_model: cross-encoder/ms-marco-MiniLM-L12-v2
+  cross_encoder_device: auto
+  cross_encoder_top_n: 128
+  cross_encoder_batch_size: 32
+  max_pair_text_chars: 2400
 
 query_decomposition:
   enabled: false
+  max_subqueries: 4
+  candidate_k_per_subquery: 400
+  max_total_candidates: 2400
 
 query_expansion:
   enabled: false
+  max_expansions: 3
+  candidate_k_per_expansion: 400
+  max_total_candidates: 2400
 
 multi_hop:
   enabled: false
+  max_bridge_queries: 3
+  candidate_k_per_query: 400
+  max_total_candidates: 2400
 
 hyde:
   enabled: false
+  candidate_k: 500
 
-internet_validation:
+lambdamart:
+  enabled: false
+
+unsupported_claim_detection:
+  enabled: false
+
+context_expansion:
+  enabled: true
+  before: 3
+  after: 3
+  max_total_chunks: 75
+  max_total_chunks_after_parent: 100
+
+parent_child:
+  enabled: true
+  children_per_parent: 12
+  max_parents: 16
+  max_total_chunks: 100
+  batch_size: 2000
+
+answer_context:
+  lookup_max_chunks: 10
+  lookup_max_chars: 20000
+  build_max_chunks: 16
+  build_max_chars: 40000
+  biography_max_chunks: 16
+  biography_max_chars: 40000
+  location_max_chunks: 10
+  location_max_chars: 20000
+  max_chars_per_chunk: 4000
+
+retrieval_cache:
   enabled: false
 
 dataset_creation:
   workers: 1
   max_inflight: 1
 
+internet_validation:
+  enabled: false
+
+peft:
+  training:
+    batch_size: 16
+    gradient_accumulation_steps: 8
+    gradient_checkpointing: true
+    bf16: true
+    fp16: false
+
+  embedding:
+    device: auto
+    inference_batch_size: 64
+
+    training:
+      batch_size: 32
+      gradient_accumulation_steps: 4
+
 source_overrides:
   genshin_wiki:
     crawl_workers: 4
+    rate_limit_s: 2.0
+
   game8:
     crawl_workers: 2
+    rate_limit_s: 2.0
+
   genshin_gg:
     crawl_workers: 2
+    rate_limit_s: 2.0
 
 logging:
-  file: null
+  file: rag/logs/hpc.log

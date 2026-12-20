@@ -6,14 +6,24 @@ runtime:
   embedding_provider: ollama
   qa_provider: ollama
   accelerator: cpu
+  cpu_threads: 4
+  torch_threads: 2
+  torch_interop_threads: 1
 
 ollama:
   base_url: http://localhost:11434
   embedding_model: all-minilm:latest
   qa_model: llama3.2:3b
+
+  qa_num_thread: 4
+  qa_num_gpu: 0
   qa_num_ctx: 4096
   qa_num_predict: 512
-  embed_keep_alive: "10m"
+  qa_keep_alive: "5m"
+
+  embed_num_thread: 4
+  embed_num_gpu: 0
+  embed_keep_alive: "5m"
 
 llamacpp:
   n_gpu_layers: 0
@@ -41,22 +51,58 @@ threading:
 fts5:
   batch_size: 1000
 
+faiss:
+  index_mode: flat_ip
+  metric: cosine
+  threads: 4
+  batch_size: 1000
+  add_batch_size: 500
+
+  nlist: 512
+  nprobe: 16
+
+  hnsw_m: 16
+  hnsw_ef_construction: 100
+  hnsw_ef_search: 128
+
 turbovec:
+  bit_width: 4
   batch_size: 512
   calibration_size: 10000
+  candidate_k: 150
+  model_source: runtime
+  model_mismatch: error
 
 splade:
   enabled: false
   device: cpu
+  precision: fp32
   batch_size: 4
+  max_length: 256
+  candidate_k: 100
 
 neo4j:
   enabled: false
 
+  nlp:
+    model: en_core_web_sm
+    device: cpu
+    batch_size: 16
+    workers: 1
+
+retrieval:
+  default_retriever: hybrid
+  candidate_k: 150
+  deep_candidate_multiplier: 2
+  dedup_max_per_doc: 2
+
 reranker:
   mode: feature
+  cross_encoder_model: cross-encoder/ms-marco-MiniLM-L6-v2
+  cross_encoder_device: cpu
   cross_encoder_top_n: 16
   cross_encoder_batch_size: 2
+  max_pair_text_chars: 800
 
 query_decomposition:
   enabled: false
@@ -70,23 +116,74 @@ multi_hop:
 hyde:
   enabled: false
 
+lambdamart:
+  enabled: false
+
 unsupported_claim_detection:
   enabled: false
 
+context_expansion:
+  enabled: true
+  before: 1
+  after: 1
+  max_total_chunks: 20
+  max_total_chunks_after_parent: 25
+
+parent_child:
+  enabled: true
+  children_per_parent: 4
+  max_parents: 4
+  max_total_chunks: 20
+  batch_size: 250
+
+answer_context:
+  lookup_max_chunks: 4
+  lookup_max_chars: 4000
+  build_max_chunks: 5
+  build_max_chars: 5000
+  biography_max_chunks: 5
+  biography_max_chars: 5000
+  location_max_chunks: 4
+  location_max_chars: 4000
+  max_chars_per_chunk: 1000
+
 retrieval_cache:
+  enabled: true
   max_entries: 20000
+  ttl_seconds: 86400
+  version: 2
+
+dataset_creation:
+  workers: 1
+  max_inflight: 1
 
 internet_validation:
   enabled: false
   ollama_num_thread: 4
+  source_workers: 1
+
+peft:
+  training:
+    batch_size: 1
+    fp16: false
+    bf16: false
+
+  embedding:
+    device: cpu
+    inference_batch_size: 2
 
 source_overrides:
   genshin_wiki:
     crawl_workers: 2
+    rate_limit_s: 2.0
+
   game8:
-    crawl_workers: 2
+    crawl_workers: 1
+    rate_limit_s: 2.0
+
   genshin_gg:
-    crawl_workers: 2
+    crawl_workers: 1
+    rate_limit_s: 2.0
 
 logging:
   file: rag/logs/rpi5.log

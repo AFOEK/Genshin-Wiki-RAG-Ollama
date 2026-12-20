@@ -14,7 +14,8 @@ ollama:
   connect_timeout: 15
   qa_retries: 3
   qa_keep_alive: 30m
-
+  qa_num_thread: null
+  qa_num_gpu: null
   qa_num_ctx: 16384             #16384 | 8192
   qa_num_predict: 2048          #2048 | 1024 | 512 | 256
   qa_temperature: 0.0            # 0.0 | 0.1
@@ -23,6 +24,8 @@ ollama:
   qa_min_p: 0.5
   qa_repeat_penalty: 1.08
   embed_keep_alive: "15s"
+  embed_num_thread: null
+  embed_num_gpu: null
 
 llamacpp:
   base_url: http://localhost:8081
@@ -50,6 +53,10 @@ faiss:
   hnsw_m: 32
   hnsw_ef_construction: 200
   hnsw_ef_search: 64
+  #threading
+  threads: auto
+  batch_size: 5000
+  add_batch_size: 2000
 
 neo4j:
   enabled: true
@@ -213,10 +220,13 @@ retrieval:
   deep_candidate_multiplier: 5
   rrf_k: 60
   rrf_scale: 10.0
+  faiss_rrf_weight: 1.0
+  bm25_rrf_weight: 1.0
   dedup_max_per_doc: 2
 
 reranker:
   mode: cross_encoder        # none | feature | cross_encoder
+  cross_encoder_device: auto
   cross_encoder_top_n: 32
   cross_encoder_batch_size: 8
   max_pair_text_chars: 1200
@@ -293,6 +303,11 @@ runtime:
   embedding_provider: ollama   #ollama | llamacpp | quantum_peft
   qa_provider: ollama          #ollama | llamacpp
   accelerator: auto            #auto | cpu | vulkan | opencl
+
+  cpu_threads: auto
+  torch_threads: auto
+  torch_interop_threads: 1
+
   faiss_model_mismatch: error  # error | warn | ignore
   faiss_expected_model: kaggle # kaggle | runtime | ollama | llamacpp
 
@@ -755,7 +770,7 @@ dataset_split:
 
 pipeline:
   chunk_size: 2500
-  chunk_overlap: 1500
+  chunk_overlap: 500
   max_embed_chars: 2500
   min_embed_chars: 100
   archive_raw: true
