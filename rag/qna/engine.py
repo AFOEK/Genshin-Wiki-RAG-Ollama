@@ -188,7 +188,7 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
         signature = (path_signature(faiss_dir, ("meta.json", "current/meta.json", "index.faiss", "current/index.faiss")), expected_faiss_model, faiss_mismatch_policy,)
         resource_name = ("faiss", str(Path(faiss_dir).resolve()))
 
-        return RESOURCES.get(
+        retriver = RESOURCES.get(
             resource_name,
             signature,
             lambda: FaissRetriever(
@@ -196,6 +196,15 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
                 expected_model=expected_faiss_model,
                 mismatch_policy=faiss_mismatch_policy,
             ))
+        
+        fcfg = cfg.get("faiss", {}) or {}
+        if hasattr(retriever.index, "hnsw"):
+            retriever.index.hnsw.efSearch = int(fcfg.get("hnsw_ef_search", 256))
+
+        if hasattr(retriever.index, "nprobe"):
+            retriever.index.nprobe = int(fcfg.get("nprobe", 64))
+
+        return retriever
 
     def get_lambdamart_ranker():
         lcfg=cfg.get("lambdamart",{}) or {}
@@ -815,7 +824,7 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
     chunks=dedupe_chunks(chunks, dedupe_scores, max_per_doc=max_per_doc)
 
     if reranker_mode=="cross_encoder":
-        chunks=cross_encoder_rerank(ranking_question,chunks,model_name=reranker_cfg.get("cross_encoder_model","cross-encoder/ms-marco-MiniLM-L12-v2"),top_n=int(reranker_cfg.get("cross_encoder_top_n",32)),batch_size=int(reranker_cfg.get("cross_encoder_batch_size",8)),max_pair_text_chars=int(reranker_cfg.get("max_pair_text_chars",1200)))
+        chunks=cross_encoder_rerank(ranking_question,chunks,model_name=reranker_cfg.get("cross_encoder_model","cross-encoder/ms-marco-MiniLM-L12-v2"), top_n=int(reranker_cfg.get("cross_encoder_top_n",32)), batch_size=int(reranker_cfg.get("cross_encoder_batch_size",8)), device=reranker_cfg.get("cross_encoder_device", "auto"), max_pair_text_chars=int(reranker_cfg.get("max_pair_text_chars",1200)))
     elif reranker_mode not in ("none","feature","cross_encoder"):
         raise RuntimeError(f"Unknown reranker mode: {reranker_mode}")
 

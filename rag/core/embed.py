@@ -138,7 +138,7 @@ def normalize_backend_name(name: str | None) -> str | None:
         return "quantum_peft"
     raise RuntimeError(f"Unknown embedding backend: {name}")
 
-def embed_ollama(base_url: str, model: str, text_or_texts, keep_alive: str, timeout: int):
+def embed_ollama(base_url: str, model: str, text_or_texts, keep_alive: str, timeout: int, options: dict | None = None):
     is_batch = isinstance(text_or_texts, (list, tuple))
     payload_input = list(text_or_texts) if is_batch else text_or_texts
 
@@ -148,7 +148,8 @@ def embed_ollama(base_url: str, model: str, text_or_texts, keep_alive: str, time
             "model": model,
             "input": payload_input,
             "truncate": True,
-            "keep_alive": keep_alive
+            "keep_alive": keep_alive,
+            "options": options or {},
         }, timeout = timeout)
     embeddings = data["embeddings"]
     if not is_batch:
@@ -263,12 +264,19 @@ def embed(cfg: dict, text_or_texts, backend: str | None = None, retries: int=10,
         try:
             if provider ==  "ollama":
                 ollama = cfg["ollama"]
+                options = {}
+                for name in ("num_thread", "num_gpu"):
+                    value = ollama.get(f"embed_{name}")
+                    if value is not None:
+                        options[name] = value
+
                 return embed_ollama(
                     ollama["base_url"],
                     ollama["embedding_model"],
                     text_or_texts,
                     ollama.get("embed_keep_alive", "15s"),
-                    int(ollama.get("timeout", "180"))
+                    int(ollama.get("timeout", "180")),
+                    options=options,
                 )
             
             if provider == "llamacpp":

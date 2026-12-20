@@ -287,11 +287,13 @@ def generate(cfg: dict, prompt: str, *, retries: int | None = None, timeout: int
             "repeat_penalty",
             "top_k",
             "min_p",
+            "num_thread",
+            "num_gpu",
         )
 
         for option_name in optional_option_names:
             config_name = f"qa_{option_name}"
-            if config_name in ollama:
+            if ollama.get(config_name) is not None:
                 options[option_name] = ollama[config_name]
 
         if options_override:

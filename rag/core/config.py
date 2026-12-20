@@ -1,5 +1,8 @@
 import os
 import yaml
+import logging
+import torch
+import faiss
 
 from copy import deepcopy
 from pathlib import Path
@@ -40,7 +43,13 @@ def load_config(profile: str | None = None, config_path: str | Path | None = Non
 
     base_path = (Path(config_path) if config_path else RAG_ROOT / "config.yaml")
     cfg = read_yaml(base_path)
-    profile_path = RAG_ROOT / f"config_{profile}.yaml"
+    PROFILE_ROOT = RAG_ROOT.parent / "profile"
+    profile_files = {
+        "default": "default.yaml",
+        "hpc": "hpc.yaml",
+        "rpi5": "rpi.yaml",
+    }
+    profile_path = PROFILE_ROOT / profile_files[profile]
     cfg = deep_merge(cfg, read_yaml(profile_path))
     apply_source_overrides(cfg)
     storage = cfg.setdefault("storage", {})
@@ -104,6 +113,40 @@ def validate_config(cfg: dict) -> None:
     for key in ("primary_root", "secondary_root"):
         value = cfg.get("storage", {}).get(key)
         if value and ("$" in str(value)):
-            raise ValueError(
-                f"Unresolved storage variable: {value}"
-            )
+            raise ValueError(f"Unresolved storage variable: {value}")
+
+def available_cpu_threads() -> int:
+    available = os.cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        available = min(available, len(os.sched_getaffinity(0)),)
+
+    slurm_threads = os.getenv("SLURM_CPUS_PER_TASK")
+    if slurm_threads:
+        available = min(available, int(slurm_threads),)
+
+    return max(1, available)
+
+def resolve_thread_count(value, *, limit=None) -> int:
+    available = available_cpu_threads()
+    if limit is not None:
+        available = min(available, int(limit))
+
+    if value is None or str(value).lower() == "auto":
+        return available
+
+    requested = int(value)
+    if requested < 1:
+        raise ValueError("Thread count must be positive")
+
+    return min(requested, available)
+
+def configure_runtime(cfg: dict) -> None:
+    log = logging.getLogger(__name__)
+    runtime = cfg.get("runtime", {}) or {}
+    cpu_threads = resolve_thread_count(runtime.get("cpu_threads", "auto"))
+    torch_threads = resolve_thread_count(runtime.get("torch_threads", "auto"), limit=cpu_threads,)
+    faiss_threads = resolve_thread_count(cfg.get("faiss", {}).get("threads", "auto"), limit=cpu_threads,)
+    torch.set_num_threads(torch_threads)
+    torch.set_num_interop_threads(resolve_thread_count(runtime.get("torch_interop_threads", 1), limit=cpu_threads,))
+    faiss.omp_set_num_threads(faiss_threads)
+    log.info("[RUNTIME] CPU=%d PyTorch=%d FAISS=%d", cpu_threads, torch_threads, faiss_threads,)

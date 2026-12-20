@@ -10,7 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from core.db import connect, ensure_db
-from core.config import load_config
+from core.config import load_config, configure_runtime
 from core.embed import embed, normalize_backend_name
 from core.embedding_workspace import activate_hq_workspace
 from core.paths import resolve_db_path
@@ -40,7 +40,7 @@ project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-from fine_tune.train_embedding import train_embedding, configure_finetune_embedding, normalize_mode,     
+from fine_tune.train_embedding import train_embedding, configure_finetune_embedding, normalize_mode    
 
 def parse_bool(x: str) -> bool:
     return str(x).strip().lower() in ("1", "true", "yes", "y", "on")
@@ -118,7 +118,7 @@ def main():
         use_finetune_model = parse_bool(args.USE_FINETUNE_MODEL)
 
         cfg = load_config(profile=args.PROFILE, config_path=args.CONFIG)
-
+        configure_runtime(cfg)
         setup_logging(
             cfg.get("logging", {}).get("file"),
             cfg.get("logging", {}).get("level", "INFO")

@@ -18,6 +18,7 @@ from difflib import SequenceMatcher
 from .types import RetrievalResult
 
 from core.embedding_workspace import activate_hq_workspace
+from core.config import load_config, configure_runtime
 
 project_root = Path(__file__).resolve().parents[2]
 if str(project_root) not in sys.path:
@@ -759,13 +760,8 @@ def expected_model_from_cfg(cfg: dict, backend: str | None = None, source: str =
 def check_faiss_model_match(*, actual_model, expected_model, policy: str = "error") -> None:
     actual_n = normalize_model_name(actual_model)
     expected_n = normalize_model_name(expected_model)
-
     if not actual_n or not expected_n:
-        log.warning(
-            "[FAISS] cannot fully validate embedding model: actual=%r expected=%r",
-            actual_model,
-            expected_model,
-        )
+        log.warning("[FAISS] cannot fully validate embedding model: actual=%r expected=%r", actual_model, expected_model,)
         return
 
     if actual_n == expected_n:
@@ -1069,10 +1065,8 @@ def filter_by_intent_source(conn: sqlite3.Connection, chunk_ids: list[int], inte
     
     return result
 
-def load_cfg(path: str = "rag/config.yaml", *, backend: str | None = None, finetune_mode: str | None = None) -> dict:
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-
+def load_cfg(path: str = "rag/config.yaml", *, backend: str | None = None, finetune_mode: str | None = None, profile: str) -> dict:
+    cfg = load_config(profile=profile, config_path=path)
     if backend == "finetune":
         mode = (finetune_mode or cfg.get("peft", {}).get("mode", "lora"))
         cfg = configure_finetune_embedding(cfg, mode)

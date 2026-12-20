@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import json, time, logging, shutil, os
-import faiss
+import json, time, logging, shutil, os, faiss
 
 from pathlib import Path
 import numpy as np
@@ -9,6 +8,7 @@ import numpy as np
 from core.paths import resolve_db_path, resolve_faiss_dir
 from core.db import read_only_connect
 from core.embed import embedding_model_name
+from core.config import resolve_thread_count
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +60,15 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
     faiss_cfg = cfg.get("faiss", {}) or {}
     index_mode = str(faiss_cfg.get("index_mode", "flat_ip")).strip().lower()
     metric_name = str(faiss_cfg.get("metric", "cosine")).strip().lower()
+    batch = int(faiss_cfg.get("batch_size", batch))
+    add_batch = int(faiss_cfg.get("add_batch_size", add_batch))
+
+    if threads is None:
+        cpu_limit = resolve_thread_count(cfg.get("runtime", {}).get("cpu_threads", "auto"))
+        threads = resolve_thread_count(faiss_cfg.get("threads", "auto"), limit=cpu_limit)
+
+    if min(batch, add_batch, threads) < 1:
+        raise ValueError("Invalid FAISS build configuration")
 
     if metric_name == "cosine":
         metric_type = faiss.METRIC_INNER_PRODUCT

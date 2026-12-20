@@ -10,8 +10,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--question", required=True)
     ap.add_argument("--config", default="rag/config.yaml")
-    ap.add_argument(
-        "--retriever",
+    ap.add_argument("--retriever",
         choices=[
             "sqlite",
             "faiss",
@@ -30,15 +29,17 @@ def main():
             "hybrid_graph",
             "hybrid_all",
         ],
-        default="hybrid",
+        default=None,
     )
     ap.add_argument("--direct_top_k", type=int, default=12)
     ap.add_argument("--broad_top_k", type=int, default=60)
     ap.add_argument("--summarize_batch_size", type=int, default=8)
+    ap.add_argument("--profile", choices=["default", "hpc", "rpi5"], default=None)
     ap.add_argument("--backend", default=None, choices=["ollama", "llamacpp", "llama.cpp", "finetune"])
     ap.add_argument("--finetune", type=str.lower, choices=["lora", "dvora"], default=None)
     args = ap.parse_args()
-    cfg = load_cfg(args.config, backend=args.backend, finetune_mode=args.finetune_mode)
+    cfg = load_cfg(args.config, profile=args.profile, backend=args.backend, finetune_mode=args.finetune_mode)
+    retriever_name = (args.retriever or cfg.get("retrieval", {}).get("default_retriever", "hybrid"))
     backend = None if args.backend == "finetune" else args.backend
     setup_logging(
         cfg.get("logging", {}).get("file"),
@@ -52,6 +53,7 @@ def main():
         direct_top_k=args.direct_top_k,
         broad_top_k=args.broad_top_k,
         summarize_batch_size=args.summarize_batch_size,
+        retriever_name=retriever_name,
         backend=backend
     )
 
