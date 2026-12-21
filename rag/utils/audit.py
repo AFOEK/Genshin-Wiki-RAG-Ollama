@@ -163,9 +163,7 @@ def audit_integrity(conn: sqlite3.Connection, sample_docs: Optional[int] = 50, s
         docs_rows_checked.append((doc_id, url, raw_zst, raw_hash))
 
     doc_pick = sample(docs_rows_checked, sample_docs, rng)
-
     docs_ok = 0
-
     for doc_id, url, raw_zst, raw_hash  in doc_pick:
         try:
             text = zstd_decompress_text(raw_zst)
@@ -393,8 +391,9 @@ def audit_faiss_against_sqlite(cfg: dict, *, index_dir: str | None = None, sampl
         SELECT e.dims AS dims
         FROM embeddings e
         JOIN chunks c ON c.chunk_id = e.chunk_id
-        WHERE c.is_active=1
-        LIMIT 1
+        JOIN docs d ON d.doc_id = c.doc_id
+        WHERE c.is_active = 1
+        AND COALESCE(d.status, 1) = 1
     """)
     r = cur.fetchone()
     if r is None:
@@ -409,7 +408,9 @@ def audit_faiss_against_sqlite(cfg: dict, *, index_dir: str | None = None, sampl
         SELECT COUNT(*)
         FROM embeddings e
         JOIN chunks c ON c.chunk_id = e.chunk_id
-        WHERE c.is_active=1
+        JOIN docs d ON d.doc_id = c.doc_id
+        WHERE c.is_active = 1
+        AND COALESCE(d.status, 1) = 1
     """)
     sqlite_active_embeds = int(cur.fetchone()[0] or 0)
 
@@ -418,8 +419,9 @@ def audit_faiss_against_sqlite(cfg: dict, *, index_dir: str | None = None, sampl
         SELECT e.chunk_id
         FROM embeddings e
         JOIN chunks c ON c.chunk_id = e.chunk_id
-        WHERE c.is_active=1
-        ORDER BY e.chunk_id
+        JOIN docs d ON d.doc_id = c.doc_id
+        WHERE c.is_active = 1
+        AND COALESCE(d.status, 1) = 1
     """)
     sqlite_ids = [int(x[0]) for x in cur.fetchall()]
 

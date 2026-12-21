@@ -52,7 +52,7 @@ fts5:
   batch_size: 1000
 
 faiss:
-  index_mode: flat_ip
+  index_mode: ivf_sq #ivf_sq | flat_ip
   metric: cosine
   threads: 4
   batch_size: 1000
@@ -60,6 +60,7 @@ faiss:
 
   nlist: 512
   nprobe: 16
+  sq_type: sq8
 
   hnsw_m: 16
   hnsw_ef_construction: 100

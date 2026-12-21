@@ -13,7 +13,7 @@ runtime:
 
 ollama:
   base_url: http://localhost:11434
-   qa_model: llama3.2:3b
+  qa_model: llama3.2:3b
 
   qa_num_thread: 8
   qa_num_gpu: null
@@ -53,7 +53,7 @@ fts5:
   batch_size: 4000
 
 faiss:
-  index_mode: hnsw
+  index_mode: carga #carga | hnsw
   metric: cosine
   threads: 12
   batch_size: 5000
@@ -65,6 +65,11 @@ faiss:
   hnsw_m: 32
   hnsw_ef_construction: 200
   hnsw_ef_search: 512
+
+  cagra_device: 0
+  cagra_build_algo: nn_descent
+  cagra_graph_degree: 64
+  cagra_intermediate_graph_degree: 128
 
 turbovec:
   bit_width: 4

@@ -44,7 +44,7 @@ fts5:
   batch_size: 8000
 
 faiss:
-  index_mode: hnsw
+  index_mode: carga #carga | hnsw
   metric: cosine
   threads: auto
   batch_size: 20000
@@ -56,6 +56,11 @@ faiss:
   hnsw_m: 48
   hnsw_ef_construction: 400
   hnsw_ef_search: 1024
+
+  cagra_device: 0
+  cagra_build_algo: ivf_pq
+  cagra_graph_degree: 64
+  cagra_intermediate_graph_degree: 128
 
 turbovec:
   bit_width: 4

@@ -39,23 +39,28 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
     log.info("[FAISS] Building from db=%s into %s", db_path, build_dir)
 
     conn = read_only_connect(str(db_path))
+    conn.execute("BEGIN")
     cur = conn.cursor()
 
     cur.execute("""
-        SELECT e.dims AS dims
+        SELECT
+            MIN(e.dims) AS dims,
+            COUNT(*) AS n
         FROM embeddings e
         JOIN chunks c ON c.chunk_id = e.chunk_id
         JOIN docs d ON d.doc_id = c.doc_id
         WHERE c.is_active = 1
         AND COALESCE(d.status, 1) = 1
-        LIMIT 1
     """)
+
     row = cur.fetchone()
-    if row is None:
-        raise RuntimeError("[FAISS] no active embeddings found (nothing to build)")
-    
+
+    if not row["n"]:
+        raise RuntimeError("[FAISS] No active embeddings found")
+
+    nrows = int(row["n"])
     d = int(row["dims"])
-    log.info("[FAISS] dims=%d", d)
+    log.info("[FAISS] vectors=%d dims=%d", nrows, d)
     
     faiss_cfg = cfg.get("faiss", {}) or {}
     index_mode = str(faiss_cfg.get("index_mode", "flat_ip")).strip().lower()
@@ -94,13 +99,54 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
         index = faiss.IndexHNSWFlat(d, hnsw_m, metric_type)
         index.hnsw.efConstruction = int(faiss_cfg.get("hnsw_ef_construction", 200))
         index.hnsw.efSearch = int(faiss_cfg.get("hnsw_ef_search", 64))
-    elif index_mode == "ivf_flat":
+    elif index_mode in {"ivf_flat", "ivf_sq", "ivf_sqfp16"}:
         nlist = int(faiss_cfg.get("nlist", 256))
-        if metric_type ==  faiss.METRIC_INNER_PRODUCT:
-            quantizer = faiss.IndexFlatIP(d)
+        if not 1 <= nlist <= nrows:
+            raise ValueError(f"[FAISS] Invalid nlist={nlist} for {nrows} vectors")
+
+        quantizer = faiss.IndexFlat(d, metric_type)
+        if index_mode == "ivf_flat":
+            index = faiss.IndexIVFFlat(quantizer, d, nlist, metric_type)
         else:
-            quantizer = faiss.IndexFlatL2(d)
-        index = faiss.IndexIVFFlat(quantizer, d, nlist, metric_type)
+            sq_type = ("sqfp16" if index_mode == "ivf_sqfp16" else str(faiss_cfg.get("sq_type", "sq8")).lower())
+            sq = faiss.ScalarQuantizer
+            types = {
+                "sq4": sq.QT_4bit,
+                "sq6": sq.QT_6bit,
+                "sq8": sq.QT_8bit,
+                "sqfp16": sq.QT_fp16,
+            }
+
+            if sq_type not in types:
+                raise ValueError(f"Unsupported sq_type={sq_type}")
+
+            index = faiss.IndexIVFScalarQuantizer(quantizer, d, nlist, types[sq_type], metric_type)
+    elif index_mode == "cagra":
+        if not hasattr(faiss, "GpuIndexCagra") or not hasattr(faiss, "Dataset"):
+            raise RuntimeError("[FAISS] CAGRA requires FAISS with cuVS and Dataset support")
+
+        cc = faiss.GpuIndexCagraConfig()
+        cc.device = int(faiss_cfg.get("cagra_device", 0))
+        if not 0 <= cc.device < faiss.get_num_gpus():
+            raise RuntimeError("[FAISS] Requested CUDA device is unavailable")
+
+        cc.graph_degree = int(faiss_cfg.get("cagra_graph_degree", 64))
+        cc.intermediate_graph_degree = int(faiss_cfg.get("cagra_intermediate_graph_degree", 128))
+
+        if not 0 < cc.graph_degree <= cc.intermediate_graph_degree < nrows:
+            raise ValueError("[FAISS] Invalid CAGRA graph degrees")
+
+        if cc.graph_degree % 2:
+            raise ValueError("[FAISS] Use an even graph degree for HNSW export")
+
+        algo = str(faiss_cfg.get("cagra_build_algo", "nn_descent")).lower()
+        if algo not in {"nn_descent", "ivf_pq", "iterative_search", "brute_force"}:
+            raise ValueError(f"Unsupported CAGRA algorithm: {algo}")
+
+        cc.build_algo = getattr(faiss, "graph_build_algo_" + algo.upper())
+        Xall = np.empty((nrows, d), dtype=np.float32)
+        index = None
+        log.info("[CAGRA] GPU=%d algorithm=%s host_memory=%.2f GiB", cc.device, algo, Xall.nbytes / 1024**3)
     else:
         raise RuntimeError(f"[FAISS] unsupported index_mode={index_mode}")
 
@@ -177,12 +223,22 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
                 raise RuntimeError(f"[FAISS] Zero-norm embeddings: {invalid_ids}")
             faiss.normalize_L2(X)
 
+        if index_mode == "cagra":
+            Xall[offset:offset + len(rows)] = X
+            ids.extend(batch_ids)
+            offset += len(rows)
+            total += len(rows)
+            if total % log_every == 0:
+                log.info("[CAGRA] loaded=%d/%d", total, nrows)
+
+            continue
+
         if isinstance(index, faiss.IndexIVF) and not trained:
             train_vecs.append(X)
             train_ids.append(batch_ids)
             total_train = sum(arr.shape[0] for arr in train_vecs)
             nlist = int(faiss_cfg.get("nlist", 256))
-            if total_train >= max(10000, nlist * 40):
+            if total_train >= min(nrows, max(10000, nlist * 40)):
                 Xtrain = np.vstack(train_vecs)
                 log.info("[FAISS] training IVF index on %d vectors", Xtrain.shape[0])
                 index.train(Xtrain)
@@ -221,10 +277,30 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
             log.info("[FAISS] indexed=%d rate=%.0f vec/s", total, rate)
     
     conn.close()
+    if index_mode == "cagra":
+        if total != nrows:
+            raise RuntimeError("[CAGRA] Incomplete dataset")
+
+        log.info("[CAGRA] Building GPU graph")
+        res = faiss.StandardGpuResources()
+        gpu = faiss.GpuIndexCagra(res, d, metric_type, cc)
+        gpu.train(faiss.Dataset.viewHost(Xall))
+        log.info("[CAGRA] Exporting to CPU HNSW")
+        index = faiss.IndexHNSWCagra(d, cc.graph_degree // 2, metric_type)
+        index.base_level_only = True
+        gpu.copyTo(index)
+        index.hnsw.efSearch = int(faiss_cfg.get("hnsw_ef_search", 128))
+        if (index.ntotal != nrows or index.d != d or index.metric_type != metric_type):
+            raise RuntimeError("[CAGRA] Export integrity failure")
+
+        del gpu, res, Xall
+        log.info("[CAGRA] Export complete vectors=%d", index.ntotal)
+
     if isinstance(index, faiss.IndexIVF):
         if not trained:
             raise RuntimeError("[FAISS] IVF index never got enough training vectors")
-        index.nprobe = int(faiss_cfg.get("nprobe", 16))
+        index.nprobe = min(index.nlist, max(1, int(faiss_cfg.get("nprobe", 16))))
+        index.make_direct_map()
     
     faiss.write_index(index, str(index_path))
     log.info("[FAISS] Index written at %s", str(index_path))
@@ -241,6 +317,11 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
     np.save(str(ids_path), np.asarray(ids, dtype=np.int64))
     log.info("[FAISS] Index ids written at %s", str(ids_path))
     meta = {
+        "stored_type": type(index).__name__,
+        "faiss_version": faiss.__version__,
+        "sq_type": (sq_type if index_mode in {"ivf_sq", "ivf_sqfp16"} else None),
+        "nlist": getattr(index, "nlist", None),
+        "nprobe": getattr(index, "nprobe", None),
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "dims": d,
         "count": int(index.ntotal),
@@ -248,6 +329,10 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
         "faiss_index": index_mode,
         "normalized": normalize,
         "db_path": str(db_path),
+        "cagra_build_algo": (algo if index_mode == "cagra" else None),
+        "cagra_graph_degree": (cc.graph_degree if index_mode == "cagra" else None),
+        "build_device": (f"cuda:{cc.device}" if index_mode == "cagra" else "cpu"),
+        "search_device": "cpu",
         "embedding_backend": cfg.get("runtime", {}).get("embedding_provider", "unknown"),
         "embedding_model": embedding_model_name(cfg),
     }
