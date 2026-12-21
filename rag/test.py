@@ -5,6 +5,7 @@ import argparse
 from qna.utils import load_cfg
 from qna.engine import answer_question
 from utils.logging_setup import setup_logging
+from core.config import configure_runtime
 
 def main():
     ap = argparse.ArgumentParser()
@@ -38,28 +39,26 @@ def main():
     ap.add_argument("--backend", default=None, choices=["ollama", "llamacpp", "llama.cpp", "finetune"])
     ap.add_argument("--finetune", type=str.lower, choices=["lora", "dvora"], default=None)
     args = ap.parse_args()
-    cfg = load_cfg(args.config, profile=args.profile, backend=args.backend, finetune_mode=args.finetune_mode)
+    cfg = load_cfg(args.config, profile=args.profile, backend=args.backend, finetune_mode=args.finetune)
     retriever_name = (args.retriever or cfg.get("retrieval", {}).get("default_retriever", "hybrid"))
     backend = None if args.backend == "finetune" else args.backend
     setup_logging(
         cfg.get("logging", {}).get("file"),
         cfg.get("logging", {}).get("level", "INFO")
     )
-
+    configure_runtime(cfg)
     answer = answer_question(
         cfg,
         args.question,
-        retriever_name=args.retriever,
+        retriever_name=retriever_name,
         direct_top_k=args.direct_top_k,
         broad_top_k=args.broad_top_k,
         summarize_batch_size=args.summarize_batch_size,
-        retriever_name=retriever_name,
-        backend=backend
+        backend=backend,
     )
 
     print("\n=== ANSWER ===\n")
     print(answer)
-
 
 if __name__ == "__main__":
     main()

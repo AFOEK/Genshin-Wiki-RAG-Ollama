@@ -25,8 +25,8 @@ quantum_peft:
   auto_prepare: false
 
 embedding_workspace:
-  enabled: false
-  build_turbovec: false
+  enabled: true
+  build_turbovec: true
   snapshot_mode: full
 
 crawler:
@@ -44,7 +44,7 @@ fts5:
   batch_size: 8000
 
 faiss:
-  index_mode: carga #carga | hnsw
+  index_mode: cagra #cagra | hnsw
   metric: cosine
   threads: auto
   batch_size: 20000

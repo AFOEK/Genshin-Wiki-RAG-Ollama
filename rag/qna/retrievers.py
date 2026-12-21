@@ -18,26 +18,12 @@ from graph.utils_graph import entity_key
 
 log = logging.getLogger(__name__)
 
-faiss_retriever_cache: dict[str, FaissRetriever] = {}
-
 splade_retriever_cache = {}
 splade_model_locks = {}
 splade_model_locks_guard = threading.Lock()
 
 class FaissRetriever:
-    def __new__(cls, faiss_dir: Path, *, expected_model: str | None = None, mismatch_policy:str = "error"):
-        key = str(faiss_dir)
-        if key not in faiss_retriever_cache:
-            instance = super().__new__(cls)
-            instance._initialized = False
-            faiss_retriever_cache[key] = instance
-        return faiss_retriever_cache[key]
-
     def __init__(self, faiss_dir: Path, *, expected_model: str | None = None, mismatch_policy: str = "error"):
-        if self._initialized:
-            if expected_model:
-                check_faiss_model_match(actual_model=self.model, expected_model=expected_model, policy=mismatch_policy)
-            return
         current = faiss_dir / "current"
         self.index_path = current / "index.faiss"
         self.ids_path = current / "ids.npy"
@@ -55,7 +41,6 @@ class FaissRetriever:
             check_faiss_model_match(actual_model=self.model, expected_model=expected_model, policy=mismatch_policy)
         log.info("[FAISS] loaded index dims=%d model=%s ntotal=%d",
              self.dims, self.model, self.index.ntotal)
-        self._initialized = True
 
     def search(self, query_vec: np.ndarray, k: int) -> list[tuple[int, float]]:
         k = min(k, self.index.ntotal)

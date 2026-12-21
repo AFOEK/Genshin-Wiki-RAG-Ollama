@@ -53,7 +53,7 @@ fts5:
   batch_size: 4000
 
 faiss:
-  index_mode: carga #carga | hnsw
+  index_mode: cagra #cagra | hnsw
   metric: cosine
   threads: 12
   batch_size: 5000

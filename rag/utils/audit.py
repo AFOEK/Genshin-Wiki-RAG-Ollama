@@ -413,8 +413,6 @@ def audit_faiss_against_sqlite(cfg: dict, *, index_dir: str | None = None, sampl
         AND COALESCE(d.status, 1) = 1
     """)
     sqlite_active_embeds = int(cur.fetchone()[0] or 0)
-
-    
     cur.execute("""
         SELECT e.chunk_id
         FROM embeddings e
@@ -422,18 +420,20 @@ def audit_faiss_against_sqlite(cfg: dict, *, index_dir: str | None = None, sampl
         JOIN docs d ON d.doc_id = c.doc_id
         WHERE c.is_active = 1
         AND COALESCE(d.status, 1) = 1
+        ORDER BY e.chunk_id
     """)
     sqlite_ids = [int(x[0]) for x in cur.fetchall()]
-
+    conn.close()
     faiss_ids = ids.astype(np.int64, copy=False).tolist()
-
     if len(sqlite_ids) != len(faiss_ids):
         failures.append(f"count_mismatch: sqlite_active={len(sqlite_ids)} faiss={len(faiss_ids)}")
     else:
         if sqlite_ids != faiss_ids:
             failures.append("id_order_or_content_mismatch_between_sqlite_and_faiss")
 
-    if hasattr(index, "reconstruct") and index.ntotal > 0 and d > 0:
+    if d != index.d:
+        failures.append(f"dims_mismatch: meta={d} index={index.d}")
+    elif sample_self_test > 0 and index.ntotal > 0 and d > 0:
         n = int(index.ntotal)
         take = min(sample_self_test, n)
         step = max(1, n // take)
@@ -457,10 +457,8 @@ def audit_faiss_against_sqlite(cfg: dict, *, index_dir: str | None = None, sampl
                 if take <= 0:
                     break
             except RuntimeError as ex:
-                msg = str(ex).lower()
-                if "direct map not intializaed" in msg:
-                    failures.append("direct_map_not_initialized")
-                    break
+                failures.append(f"self_test_exception: position={i} error={ex}")
+                break
     
     faiss_cfg = cfg.get("faiss", {}) or {}
     cfg_metric = str(faiss_cfg.get("metric", "cosine")).strip().lower()

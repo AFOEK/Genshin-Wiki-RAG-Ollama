@@ -24,7 +24,7 @@ project_root = Path(__file__).resolve().parents[2]
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-from fine_tune.train_embedding import configure_finetune_embedding
+from fine_tune.train_embed import configure_finetune_embedding
 
 log = logging.getLogger(__name__)
 
@@ -987,15 +987,6 @@ def make_intent_fts5_query(question: str, intent: str) -> str | None:
             entity_terms = extract_entity_terms(question)
             if entity_terms:
                 build_entity = entity_terms[0]
-
-        if build_entity:
-            entity_key = normalize_title_key(build_entity)
-            entity_chunks = [row for row in selected_chunks if entity_key in normalize_title_key(str(row.get("title") or ""))]
-
-            if entity_chunks:
-                selected_chunks = entity_chunks
-            else:
-                log.warning("[BUILD] final context lost target entity=%r selected_titles=%s", build_entity, [row.get("title") for row in selected_chunks])
 
         if not build_entity:
             return None

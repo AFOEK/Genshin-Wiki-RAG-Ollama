@@ -188,7 +188,7 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
         signature = (path_signature(faiss_dir, ("meta.json", "current/meta.json", "index.faiss", "current/index.faiss")), expected_faiss_model, faiss_mismatch_policy,)
         resource_name = ("faiss", str(Path(faiss_dir).resolve()))
 
-        retriver = RESOURCES.get(
+        retriever = RESOURCES.get(
             resource_name,
             signature,
             lambda: FaissRetriever(
@@ -202,7 +202,7 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
             retriever.index.hnsw.efSearch = int(fcfg.get("hnsw_ef_search", 256))
 
         if hasattr(retriever.index, "nprobe"):
-            retriever.index.nprobe = int(fcfg.get("nprobe", 64))
+            retriever.index.nprobe = min(retriever.index.nlist, max(1, int(fcfg.get("nprobe", 64))))
 
         return retriever
 
@@ -1154,7 +1154,11 @@ def retrieve_question_context(cfg: dict, question: str, *, retriever_name: str =
         intent=f"{intent}:v{cache_version}",
         subtypes=build_subtypes,
         db_path=db_path,
-        index_meta={"query_expansion": expansion_signature},
+        index_meta={
+            "query_expansion": expansion_signature,
+            "faiss": cfg.get("faiss", {}),
+            "faiss_files": path_signature(resolve_faiss_dir(cfg), ("current/meta.json", "current/index.faiss", "current/ids.npy")),
+        },
     )
 
     cached = cache.get(cache_key)

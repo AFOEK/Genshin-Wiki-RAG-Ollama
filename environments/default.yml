@@ -95,7 +95,7 @@ dependencies:
   # NVIDIA GPU / CUDA
   # --------------------------------------------------------------------------
   - pytorch-gpu=2.15.*
-  - cuda-version=13.4
+  - cuda-version=13.2
   - faiss-gpu-cuvs=1.16.0
   - libnvjitlink
   - cupy

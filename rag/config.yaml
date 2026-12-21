@@ -44,7 +44,7 @@ fts5:
   batch_size: 2000
 
 faiss:
-  index_mode: flat_ip      # flat_ip | ivf_flat | hnsw | ivf_sq | flat_l2 | carga
+  index_mode: flat_ip      # flat_ip | ivf_flat | hnsw | ivf_sq | flat_l2 | cagra
   metric: cosine           # cosine | ip | l2
   # IVF only
   nlist: 8192
