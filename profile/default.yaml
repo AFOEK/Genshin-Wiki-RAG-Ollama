@@ -1,6 +1,6 @@
 storage:
-  primary_root: D:/genshin_rag
-  secondary_root: $HOME/Documents/Genshin-Wiki-RAG-Ollama/rag
+  primary_root: $HOME/Documents/Genshin-Wiki-RAG-Ollama
+  secondary_root: $HOME/genshin_rag
 
 runtime:
   embedding_provider: ollama

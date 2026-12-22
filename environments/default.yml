@@ -5,6 +5,7 @@ channels:
   - nvidia
   - rapidsai
   - conda-forge
+  - nodefaults
 
 dependencies:
   - python=3.12
@@ -94,7 +95,7 @@ dependencies:
   # --------------------------------------------------------------------------
   # NVIDIA GPU / CUDA
   # --------------------------------------------------------------------------
-  - pytorch-gpu=2.15.*
+  - pytorch-gpu
   - cuda-version=13.2
   - faiss-gpu-cuvs=1.16.0
   - libnvjitlink
@@ -114,6 +115,13 @@ dependencies:
   - spacy-transformers
 
   # --------------------------------------------------------------------------
+  # Quantum computing
+  # --------------------------------------------------------------------------
+  - qiskit>=2,<2.7
+  - qiskit-aer=0.17.2=cpu_*
+  - qiskit-ibm-runtime=0.45.*
+
+  # --------------------------------------------------------------------------
   # PyPI packages
   # --------------------------------------------------------------------------
   - pip:
@@ -123,7 +131,7 @@ dependencies:
       # Quantum computing
       - pennylane
       - pennylane-lightning
-      - qiskit
+      - pennylane-qiskit
 
       # General utilities
       - DrissionPage

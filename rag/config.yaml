@@ -601,7 +601,7 @@ peft:
     base_model: Snowflake/snowflake-arctic-embed-l-v2.0
     output_dir: data/models/classical_{mode}_{run_id}
     run_id: seed42-v1
-
+    working_dir: data/peft/working
     pairs_file: fine_tune/data/clean/genshin_retrieval_clean.jsonl
     train_split: data/training/genshin_lora_train.jsonl
     val_split: data/training/genshin_lora_val.jsonl

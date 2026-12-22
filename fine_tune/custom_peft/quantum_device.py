@@ -69,9 +69,13 @@ class IBMFakeNoiseFactory:
 
         fake_backend = self.get_fake_backend()
         available = AerSimulator().available_devices()
+        if self.simulation_device == "AUTO":
+            self.simulation_device = "GPU" if "GPU" in available else "CPU"
+
         if self.simulation_device not in available:
             raise RuntimeError(f"Aer {self.simulation_device} unavailable. Available devices: {available}")
 
+        log.info("[QUANTUM] Available devices=%s selected=%s", available, self.simulation_device,)
         batched_gpu = (self.batched_shots_gpu and self.simulation_device == "GPU" and self.simulation_method == "statevector")
         simulator = AerSimulator.from_backend(
             fake_backend,

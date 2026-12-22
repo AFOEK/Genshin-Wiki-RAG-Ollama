@@ -10,8 +10,10 @@ from pathlib import Path
 from copy import deepcopy
 from safetensors.torch import save_file
 
-from core.paths import resolve_storage_root
+from .custom_peft import configs
 from .custom_peft.HybridQuantumRetriever import HybridQuantumRetriever
+from core.config import resolve_thread_count
+from core.paths import resolve_storage_root
 
 log = logging.getLogger(__name__)
 
@@ -194,8 +196,13 @@ def train_embedding(cfg, mode):
     ecfg = cfg["peft"]["embedding"]
     acfg = ecfg[mode]
     tcfg = ecfg["training"]
-    output_dir = resolve_model_dir(cfg, mode)
 
+    # Apply active storage profile.
+    configs.configure_peft_paths(resolve_storage_root(cfg), ecfg,)
+
+    # Apply active CPU configuration.
+    configs.CPU_THREADS = resolve_thread_count(cfg.get("runtime", {}).get("cpu_threads", "auto"))
+    output_dir = resolve_model_dir(cfg, mode)
     if output_dir.exists():
         raise FileExistsError(f"Checkpoint already exists: {output_dir}. Select a different run_id.")
 

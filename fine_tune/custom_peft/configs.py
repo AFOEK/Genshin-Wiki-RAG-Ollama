@@ -3,20 +3,53 @@ import os
 
 from pathlib import Path
 
-SEEDS = [42, 72, 102, 114, 202, 568, 854, 902, 1096, 2026] #42, 72, 102, 114, 202, 568, 854, 902, 1096, 2026
-MODEL_NAME = "Snowflake/snowflake-arctic-embed-l-v2.0" #Snowflake/snowflake-arctic-embed-l-v2.0, sentence-transformers/all-MiniLM-L6-v2
-DATASET_MODE = "genshin"  # "genshin" or "wikiqa"
-GENSHIN_SOURCE_TRAIN_PATH = "/home/fmontalfu/kaggle/input/datasets/afoek88/genshin-impact-peft-dataset/genshin_lora_train.jsonl"
-GENSHIN_SOURCE_VALIDATION_PATH = "/home/fmontalfu/kaggle/input/datasets/afoek88/genshin-impact-peft-dataset/genshin_lora_val.jsonl"
-GENSHIN_RETRIEVAL_DIR = Path("/home/fmontalfu/kaggle/working/genshin_retrieval")
-GENSHIN_TRAIN_PATH = str(GENSHIN_RETRIEVAL_DIR / "train.jsonl")
-GENSHIN_VALIDATION_PATH = str(GENSHIN_RETRIEVAL_DIR / "validation.jsonl")
+# --------------------------------------------------------------------------
+# Project configuration
+# --------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# --------------------------------------------------------------------------
+# Experiment configuration
+# --------------------------------------------------------------------------
+
+SEEDS = [42, 72, 102, 114, 202, 568, 854, 902, 1096, 2026]
+
+MODEL_NAME = "Snowflake/snowflake-arctic-embed-l-v2.0"
+DATASET_MODE = "genshin"  # genshin | wikiqa
 REBUILD_GENSHIN_RETRIEVAL = False
-OUTPUT_DIR = "/home/fmontalfu/kaggle/working"
-PLOT_DIR = Path(OUTPUT_DIR) / "plots"
-PLOT_DIR.mkdir(parents=True, exist_ok=True)
-CIRCUIT_DIR = Path(OUTPUT_DIR) / "quantum_circuits"
-CIRCUIT_DIR.mkdir(parents=True, exist_ok=True)
+
+# --------------------------------------------------------------------------
+# Dynamic storage configuration
+# --------------------------------------------------------------------------
+
+def configure_peft_paths(storage_root, ecfg: dict) -> None:
+    global GENSHIN_SOURCE_TRAIN_PATH, GENSHIN_SOURCE_VALIDATION_PATH
+    global GENSHIN_RETRIEVAL_DIR, GENSHIN_TRAIN_PATH, GENSHIN_VALIDATION_PATH
+    global OUTPUT_DIR, PLOT_DIR, CIRCUIT_DIR, MODULE_CACHE_DIR, CACHE_DIR
+    global TRAIN_CACHE_PATH, VALIDATION_CACHE_PATH
+
+    root = Path(os.path.expandvars(str(storage_root))).expanduser().resolve()
+
+    def resolve(value):
+        return (root / Path(os.path.expandvars(str(value))).expanduser()).resolve()
+
+    GENSHIN_SOURCE_TRAIN_PATH = str(resolve(ecfg.get("train_split", "data/training/genshin_lora_train.jsonl")))
+    GENSHIN_SOURCE_VALIDATION_PATH = str(resolve(ecfg.get("val_split", "data/training/genshin_lora_val.jsonl")))
+    work = resolve(ecfg.get("working_dir", "data/peft/working"))
+    OUTPUT_DIR = str(work)
+    GENSHIN_RETRIEVAL_DIR = work / "genshin_retrieval"
+    GENSHIN_TRAIN_PATH = str(GENSHIN_RETRIEVAL_DIR / "train.jsonl")
+    GENSHIN_VALIDATION_PATH = str(GENSHIN_RETRIEVAL_DIR / "validation.jsonl")
+    PLOT_DIR = work / "plots"
+    CIRCUIT_DIR = work / "quantum_circuits"
+    MODULE_CACHE_DIR = work / "module_prefix_cache"
+    CACHE_DIR = work / "embedding_cache"
+    TRAIN_CACHE_PATH = CACHE_DIR / "snowflake_genshin_train.pt"
+    VALIDATION_CACHE_PATH = CACHE_DIR / "snowflake_genshin_validation.pt"
+
+configure_peft_paths(os.getenv("RAG_STORAGE_ROOT") or REPO_ROOT, {})
+CPU_THREADS = torch.get_num_threads()
 POOLED_ADAPTER_MODES = ["classical_lora", "classical_dvora", "hq_lora", "hq_dvora"]
 MODULE_ADAPTER_MODES = ["module_hq_lora", "module_hq_dvora"]
 CLASSICAL_ADAPTER_MODES = ["classical_lora", "classical_dvora"]
@@ -115,22 +148,18 @@ USE_LR_SCHEDULER = True
 LR_SCHEDULER_FACTOR = 0.5
 LR_SCHEDULER_PATIENCE = 1
 LR_SCHEDULER_THRESHOLD = 1e-3
+# --------------------------------------------------------------------------
+# Embedding and module caching
+# --------------------------------------------------------------------------
 USE_EMBEDDING_CACHE = True
 REBUILD_EMBEDDING_CACHE = True
 USE_MODULE_PREFIX_CACHE = True
 REBUILD_MODULE_PREFIX_CACHE = True
 MODULE_CACHE_BATCH_SIZE = 16
-MODULE_CACHE_DIR = Path("/home/fmontalfu/kaggle/working/module_prefix_cache")
-MODULE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 MODULE_ADAPTER_DEVICE = torch.device("cpu")
-CPU_THREADS = int(os.environ.get("SLURM_CPUS_PER_TASK", "16"))
 QUERY_MAX_LENGTH = 80
 DOCUMENT_MAX_LENGTH = 320
 CACHE_BATCH_SIZE = 64
-CACHE_DIR = Path("/home/fmontalfu/kaggle/working/embedding_cache")
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
-TRAIN_CACHE_PATH = CACHE_DIR / "snowflake_genshin_train.pt"
-VALIDATION_CACHE_PATH = CACHE_DIR / "snowflake_genshin_validation.pt"
 MIN_DELTA = 1e-3
 TEMPERATURE = 0.05
 MAX_LENGTH = 256 # 256 | 512
@@ -142,11 +171,10 @@ IBM_FAKE_BACKEND_NAME = "FakeSherbrooke"
 NOISY_SHOTS = 1024
 NOISY_DIFF_METHOD = "parameter-shift" # adjoint or parameter-shift
 NOISE_SIMULATION_METHOD = "density_matrix"
-NOISE_SIMULATION_DEVICE = "CPU"
+NOISE_SIMULATION_DEVICE = "AUTO"  # AUTO | CPU | GPU
 NOISE_BATCHED_SHOTS_GPU = True
 ACTIVE_SHOTS = NOISY_SHOTS if USE_IBM_FAKE_NOISE else SHOTS
 ACTIVE_DIFF_METHOD = NOISY_DIFF_METHOD if USE_IBM_FAKE_NOISE else DIFF_METHOD
-CPU_THREADS = int(os.environ.get("OMP_NUM_THREADS", "128"))
 MODEL_PROFILES = {
     "sentence-transformers/all-MiniLM-L6-v2": {
         "pooling_mode": "mean",
@@ -163,3 +191,22 @@ MODEL_PROFILES = {
         "model_kwargs": {"add_pooling_layer": False},
     },
 }
+# --------------------------------------------------------------------------
+# Working directory initialization
+# -------------------------------------------------------------------------
+
+def ensure_peft_directories() -> None:
+    directories = [
+        GENSHIN_RETRIEVAL_DIR,
+        PLOT_DIR,
+        CIRCUIT_DIR,
+    ]
+
+    if USE_EMBEDDING_CACHE:
+        directories.append(CACHE_DIR)
+
+    if USE_MODULE_PREFIX_CACHE:
+        directories.append(MODULE_CACHE_DIR)
+
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)

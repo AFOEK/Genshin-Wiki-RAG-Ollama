@@ -110,9 +110,12 @@ dependencies:
       - turbovec
 
       # Quantum computing
-      - pennylane
+      - pennylane==0.45.1
       - pennylane-lightning
-      - qiskit
+      - pennylane-qiskit==0.45.1
+      - qiskit>=2,<2.7
+      - qiskit-aer==0.17.2
+      - qiskit-ibm-runtime==0.45.1
 
       # General utilities
       - DrissionPage
