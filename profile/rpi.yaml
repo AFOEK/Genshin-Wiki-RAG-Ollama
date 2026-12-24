@@ -164,14 +164,29 @@ internet_validation:
   source_workers: 1
 
 peft:
+  enabled: false
+  mode: lora
+  max_seq_length: 512
+
   training:
     batch_size: 1
-    fp16: false
+    gradient_accumulation_steps: 1
+    gradient_checkpointing: false
     bf16: false
+    fp16: false
 
   embedding:
+    train_enabled: false
     device: cpu
     inference_batch_size: 2
+
+  lora:
+    r: 4
+    alpha: 8
+
+  dvora:
+    r: 4
+    alpha: 8
 
 source_overrides:
   genshin_wiki:

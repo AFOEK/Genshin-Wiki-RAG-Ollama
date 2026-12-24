@@ -173,20 +173,86 @@ internet_validation:
   enabled: false
 
 peft:
+  enabled: true
+  mode: dvora
+  max_seq_length: 2048
+  packing: false
+
+  quantization:
+    enabled: false
+    bnb_4bit_compute_dtype: bfloat16
+
   training:
-    batch_size: 16
-    gradient_accumulation_steps: 8
+    batch_size: 2
+    gradient_accumulation_steps: 16
     gradient_checkpointing: true
     bf16: true
     fp16: false
 
   embedding:
-    device: auto
+    device: cuda
     inference_batch_size: 64
 
     training:
       batch_size: 32
       gradient_accumulation_steps: 4
+
+  lora:
+    r: 32
+    alpha: 64
+    dropout: 0.05
+
+  loraplus:
+    r: 32
+    alpha: 64
+    optimizer: adamw
+    lr_ratio: 16
+
+  dora:
+    r: 32
+    alpha: 64
+
+  vera:
+    r: 256
+
+  dvora:
+    r: 256
+    alpha: 32
+
+  adalora:
+    init_r: 32
+    target_r: 16
+
+  pvera:
+    r: 256
+
+  loha:
+    r: 16
+    alpha: 32
+
+  lokr:
+    r: 16
+    alpha: 32
+
+  randlora:
+    r: 32
+    alpha: 640
+
+  oft:
+    oft_block_size: 32
+
+  boft:
+    boft_block_size: 8
+    boft_n_butterfly_factor: 1
+
+  bora:
+    r: 32
+    alpha: 64
+
+  xlora:
+    xlora_depth: 2
+    xlora_size: 2048
+    xlora_dropout_p: 0.2
 
 source_overrides:
   genshin_wiki:

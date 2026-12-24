@@ -28,6 +28,14 @@ def normalize_mode(mode: str) -> str:
         raise ValueError(f"Unsupported embedding fine-tune mode: {mode}")
     return mode
 
+def embedding_adapter_config(cfg, mode):
+    acfg = cfg["peft"][mode]
+    return {
+        "rank": int(acfg["r"]),
+        "alpha": float(acfg["alpha"]),
+        "dropout": float(acfg.get("dropout", 0.05)),
+    }
+
 def resolve_training_path(cfg, value) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
@@ -146,7 +154,7 @@ def retrieval_loss(model, rows, ecfg):
 
 def export_embedding_adapter(model, cfg, mode, validation_loss):
     ecfg = cfg["peft"]["embedding"]
-    acfg = ecfg[mode]
+    acfg = embedding_adapter_config(cfg, mode)
     output_dir = resolve_model_dir(cfg, mode)
     output_dir.mkdir(parents=True, exist_ok=False,)
     state = {f"adapter.{name}": tensor.detach().cpu().contiguous() for name, tensor in model.adapter.state_dict().items()}
@@ -194,8 +202,8 @@ def export_embedding_adapter(model, cfg, mode, validation_loss):
 def train_embedding(cfg, mode):
     mode = normalize_mode(mode)
     ecfg = cfg["peft"]["embedding"]
-    acfg = ecfg[mode]
-    tcfg = ecfg["training"]
+    acfg = embedding_adapter_config(cfg, mode)
+    tcfg = cfg["peft"]["training"] | ecfg.get("training", {})
 
     # Apply active storage profile.
     configs.configure_peft_paths(resolve_storage_root(cfg), ecfg,)
