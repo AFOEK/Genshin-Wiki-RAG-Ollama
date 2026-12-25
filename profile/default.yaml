@@ -39,14 +39,14 @@ embedding_workspace:
   snapshot_mode: full
 
 crawler:
-  default_workers: 8
-  max_concurrent_requests: 16
+  default_workers: 16
+  max_concurrent_requests: 32
 
 threading:
   embed_workers: 1
-  embed_batch_size: 32
+  embed_batch_size: 64
   embed_batch_wait_ms: 200
-  embed_queue_size: 2048
+  embed_queue_size: 4096
   document_queue_size: 1024
 
 fts5:
@@ -69,7 +69,7 @@ faiss:
   cagra_device: 0
   cagra_build_algo: nn_descent
   cagra_graph_degree: 64
-  cagra_intermediate_graph_degree: 128
+  cagra_intermediate_graph_degree: 64
 
 turbovec:
   bit_width: 4
@@ -278,16 +278,16 @@ peft:
 
 source_overrides:
   genshin_wiki:
-    crawl_workers: 8
-    rate_limit_s: 2.0
+    crawl_workers: 16
+    rate_limit_s: 1.0
 
   game8:
     crawl_workers: 4
-    rate_limit_s: 2.0
+    rate_limit_s: 1.0
 
   genshin_gg:
     crawl_workers: 4
-    rate_limit_s: 2.0
+    rate_limit_s: 1.0
 
 logging:
   file: rag/logs/default.log

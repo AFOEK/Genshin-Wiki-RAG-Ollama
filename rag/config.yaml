@@ -23,7 +23,7 @@ ollama:
   qa_top_k: 75
   qa_min_p: 0.5
   qa_repeat_penalty: 1.08
-  embed_keep_alive: "15s"
+  embed_keep_alive: "10m"
   embed_num_thread: null
   embed_num_gpu: null
 
@@ -783,8 +783,8 @@ pipeline:
   archive_raw: true
 
 crawler:
-  default_workers: 8
-  max_concurrent_requests: 16
+  default_workers: 16
+  max_concurrent_requests: 32
 
 threading:
   embed_queue_size: 2500
@@ -883,7 +883,7 @@ sources:
     api: https://genshin-impact.fandom.com/api.php
     max_pages: null
     rate_limit_s: 2.0
-    crawl_workers: 8
+    crawl_workers: 16
     validation:
       search_domains:
         - genshin-impact.fandom.com
@@ -923,7 +923,7 @@ sources:
     deny_url_regex: "([?&]c_page=\\d+|/archives/Players-Report|/comments|#comments|#comment|#respond|login|signin|signup|register|premium)"
     chunk_deny_text_regex: '(all message boards|list of message boards|co-op board|discussion board|friend requests|supporting cast|teapot designs|submissions:\s*\d+|post details)'
     rate_limit_s: 2.0
-    crawl_workers: 4
+    crawl_workers: 8
     validation:
       search_domains:
         - game8.co
@@ -950,7 +950,7 @@ sources:
     allow_url_regex: '^https://genshin\.gg(?:/(?:characters?|weapons?|artifacts?|enemies|materials?|food|tcg|tier-list|codes|builds?|teams?|farming|elements?|buffs?|ascension|resin|wishes?|banners?|events?|achievements?|domains?|bosses?|quests?)?(?:/[^/]*)?/?)?$'
     max_pages: null
     rate_limit_s: 2.0
-    crawl_workers: 4
+    crawl_workers: 8
     validation:
       search_domains:
         - genshin.gg
