@@ -109,6 +109,7 @@ dependencies:
   - sentence-transformers
   - safetensors
   - peft
+  - bitsandbytes
   # --------------------------------------------------------------------------
   # NLP
   # --------------------------------------------------------------------------
@@ -118,7 +119,7 @@ dependencies:
   # Quantum computing
   # --------------------------------------------------------------------------
   - qiskit>=2,<2.7
-  - qiskit-aer=0.17.2=cpu_*
+  - qiskit-aer-gpu
   - qiskit-ibm-runtime=0.45.*
 
   # --------------------------------------------------------------------------
@@ -130,7 +131,7 @@ dependencies:
 
       # Quantum computing
       - pennylane
-      - pennylane-lightning
+      - pennylane-lightning-gpu
       - pennylane-qiskit
 
       # General utilities
