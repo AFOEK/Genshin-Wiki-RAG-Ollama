@@ -200,6 +200,7 @@ def main():
 
         if cfg.get("_hq_workspace_active"):
             log.info("[INFO] Hybrid Quantum Workspace enabled, turning off auto crawl and database repairs")
+            db_path = resolve_db_path(cfg)
             do_crawl = False
             do_db_repair = False
 
@@ -498,7 +499,7 @@ def main():
 
         log.info("[ALL] DONE!")
     except KeyboardInterrupt:
-        log.error("[ALL] Ctrl+C received, shutting down...", flush=True)
+        logging.getLogger(__name__).error("[ALL] Ctrl+C received, shutting down...")
         raise SystemExit(-1)
 
 if __name__ == "__main__":

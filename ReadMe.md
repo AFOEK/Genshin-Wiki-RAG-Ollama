@@ -4,9 +4,12 @@
 
 With the growing amount of Genshin Impact characters, weapons, artifacts, books, environments, quests, and items, this project utilizes Retrieval-Augmented Generation (RAG) to retrieve relevant game information before generating an answer using a Large Language Model (LLM).
 
-The project is designed to run locally on a desktop, laptop, Raspberry Pi, or HPC environment. Embedding, retrieval, and answer generation are separate components. Users can use Ollama, llama.cpp, or custom Hybrid Quantum Parameter-Efficient Fine-Tuning (HQ-PEFT) retrievers according to their hardware and research requirements.
+You can crawl, embed and ask questions locally on your laptop or Raspberry Pi 5. Ollama can handle both embedding and answering questions. You can also use llama.cpp or a custom retriever. HPC is optional and used for research only.
+
+**Where do I start?** Follow [Installation](#installation), select your [device profile](#dynamic-configuration-profiles) and check [Storage setup](#storage-setup). If you already have `genshin_rag.db`, skip the crawl and go to [Embed an existing database](#embed-an-existing-database). Otherwise, follow [First run](#first-run-crawl--local-embedding--index).
 
 The main stacks used in this project are:
+
 - Python 3.12 (Conda environment).
 - SQLite3 for document, chunk, embedding, and lexical storage.
 - FAISS, TurboVec, FTS5/BM25, and SPLADE for retrieval.
@@ -40,6 +43,9 @@ Other source definitions (`lunaris`, `naoka`, `homdgcat`, `hakushin`) are disabl
   - [Before starting](#before-starting)
   - [Linux (Debian / Ubuntu / Kubuntu / Raspberry Pi OS)](#linux-debian--ubuntu--kubuntu--raspberry-pi-os)
   - [Python environment (recommended: Conda)](#python-environment-recommended-conda)
+    - [Laptop (Linux with NVIDIA GPU)](#laptop-linux-with-nvidia-gpu)
+    - [Raspberry Pi 5 (64-bit Linux)](#raspberry-pi-5-64-bit-linux)
+    - [HPC (optional, research only)](#hpc-optional-research-only)
   - [Python environment (alternative: venv)](#python-environment-alternative-venv)
   - [Windows](#windows)
   - [Installation sanity check](#installation-sanity-check)
@@ -56,7 +62,6 @@ Other source definitions (`lunaris`, `naoka`, `homdgcat`, `hakushin`) are disabl
     - [6. Run and monitor GPU workloads](#6-run-and-monitor-gpu-workloads)
   - [One-shot installation scripts](#one-shot-installation-scripts)
 - [Configuration](#configuration)
-  - [Important first-run compatibility fixes](#important-first-run-compatibility-fixes)
   - [Dynamic configuration profiles](#dynamic-configuration-profiles)
   - [Storage setup](#storage-setup)
   - [Recommended first local configuration](#recommended-first-local-configuration)
@@ -64,6 +69,11 @@ Other source definitions (`lunaris`, `naoka`, `homdgcat`, `hakushin`) are disabl
 - [Usage](#usage)
   - [Main pipeline arguments](#main-pipeline-arguments)
   - [First run (crawl + local embedding + index)](#first-run-crawl--local-embedding--index)
+    - [Try a small crawl first](#try-a-small-crawl-first)
+    - [Laptop](#laptop)
+    - [Raspberry Pi 5](#raspberry-pi-5)
+  - [Copy the database to the Raspberry Pi](#copy-the-database-to-the-raspberry-pi)
+  - [Embed an existing database](#embed-an-existing-database)
   - [Update an existing corpus](#update-an-existing-corpus)
   - [Database repair and audit](#database-repair-and-audit)
   - [FAISS migration and audit](#faiss-migration-and-audit)
@@ -78,6 +88,7 @@ Other source definitions (`lunaris`, `naoka`, `homdgcat`, `hakushin`) are disabl
 - [NLP knowledge graph](#nlp-knowledge-graph)
   - [Neo4j installation](#neo4j-installation)
   - [NLP dependencies](#nlp-dependencies)
+  - [Graph compatibility fixes for this revision](#graph-compatibility-fixes-for-this-revision)
   - [Graph configuration](#graph-configuration)
   - [Automatic entity catalog](#automatic-entity-catalog)
   - [Graph synchronization](#graph-synchronization)
@@ -91,6 +102,7 @@ Other source definitions (`lunaris`, `naoka`, `homdgcat`, `hakushin`) are disabl
   - [Export and upload](#export-and-upload)
   - [Pull Kaggle results](#pull-kaggle-results)
 - [Parameter Efficient Fine-Tuning (PEFT)](#parameter-efficient-fine-tuning-peft)
+  - [Train and use a LoRA or DVoRA embedding](#train-and-use-a-lora-or-dvora-embedding)
   - [Dataset creation](#dataset-creation)
   - [Combine existing datasets](#combine-existing-datasets)
   - [Dataset validation pipeline](#dataset-validation-pipeline)
@@ -149,6 +161,10 @@ flowchart TD
 ```text
 Genshin-Wiki-RAG-Ollama/
 ├── ReadMe.md
+├── environments/           # Conda environments for each device
+│   ├── default.yml
+│   ├── rpi.yml
+│   └── hpc.yml
 ├── environment.yml
 ├── requirements.txt
 ├── .env.example
@@ -170,13 +186,15 @@ Genshin-Wiki-RAG-Ollama/
 │   └── utils/              # Cleaning, filtering, repair, auditing and logging
 ├── kaggle_tools/           # Chunk export, upload and result import
 ├── fine_tune/
+│   ├── dataset/             # Train and validation JSONL files
+│   ├── train_embed.py       # LoRA and DVoRA retriever training
 │   ├── custom_peft/         # Classical and hybrid quantum adapters
 │   ├── internet_validation/ # Blind external verification
 │   └── ...                  # Dataset generation, validation and training
 └── external/searxng/        # SearXNG settings and archive extraction helper
 ```
 
-Generated data, model weights, external servers and completed training checkpoints are not bundled with the repository.
+The included training splits are for fine-tuning. For normal use you need a crawl or a copy of your SQLite corpus. Download the Ollama models separately.
 
 ## Installation
 
@@ -184,7 +202,7 @@ Generated data, model weights, external servers and completed training checkpoin
 
 Use Python 3.12 and a dedicated Python environment. A CPU installation is sufficient to start using the local Ollama pipeline. GPU acceleration is optional. Full corpus indexing, large models, training, and multiple embedding workspaces can require substantial RAM, VRAM, disk space, and processing time.
 
-For first-time users, start with Ollama, SQLite and FAISS/BM25. Neo4j, SPLADE, Kaggle and the training pipeline can be configured afterward.
+For first-time users, start with Ollama, SQLite and FAISS/BM25. Use `rag/main.py` for local runs. The [one-for-all script](#one-for-all-script) also uploads chunks to Kaggle. Neo4j, SPLADE, Kaggle and the training pipeline can be configured afterward.
 
 All commands below assume the terminal is at the repository root unless stated otherwise. Use `python` from the activated environment; on Linux `python3` can also be used if it resolves to that environment.
 
@@ -208,25 +226,47 @@ cd Genshin-Wiki-RAG-Ollama
 
 ### Python environment (recommended: Conda)
 
-Install [Miniforge](https://github.com/conda-forge/miniforge) for your operating system and CPU architecture, then create the environment:
+Install [Miniforge](https://github.com/conda-forge/miniforge) or use your existing Conda installation. Open a terminal in the project directory. If you have the companion patch, [apply it first](#troubleshooting) to avoid importing optional packages on startup. Pick **one** environment per machine. All three use the name `rag` so the activation command stays the same.
+
+#### Laptop (Linux with NVIDIA GPU)
 
 ```shell
-conda env create -f environment.yml
+conda env create -f environments/default.yml
 conda activate rag
 ```
 
-The supplied [`environment.yml`](environment.yml) contains the scientific stack, spaCy, CPU PyTorch, CPU FAISS, Neo4j client, Transformers and quantum research dependencies.
+Already have the laptop environment? Update it with `conda env update -n rag -f environments/default.yml`. If the old environment has both pip and Conda builds of FAISS, use a clean environment. Keep one FAISS build per environment.
 
-For an existing environment:
+#### Raspberry Pi 5 (64-bit Linux)
+
+Run `uname -m`. It should print `aarch64`. Install the Linux aarch64 version of Miniforge. Use an SSD for the database and models if possible.
+
+Check `environments/rpi.yml` before creating it. If you see `- default` in the channel list, replace the whole `channels` block with the following.
+
+```yaml
+channels:
+  - conda-forge
+  - nodefaults
+```
 
 ```shell
-conda env update -n rag -f environment.yml
+conda env create -f environments/rpi.yml
 conda activate rag
 ```
 
-Do not run `pip install -r requirements.txt` over the Conda environment blindly. In particular, installing a second FAISS or incompatible NumPy build into the same environment can break native imports.
+The full file also includes optional packages. If a package has no ARM64 build, you can start with just the Ollama, SQLite and CPU FAISS pipeline **after deferring the optional imports** described in [Troubleshooting](#troubleshooting). Use this alternative in a fresh environment.
 
-If using a GPU, install PyTorch and spaCy GPU dependencies compatible with the actual CUDA driver, platform and Python version. Refer to [PyTorch installation](https://pytorch.org/get-started/locally/) and [spaCy installation](https://spacy.io/usage). The environment file explicitly requests a CPU PyTorch build; it does not enable CUDA just because a GPU is installed.
+```shell
+conda create -n rag --override-channels -c conda-forge python=3.12 pip pytorch-cpu faiss-cpu numpy scipy pandas pyyaml filelock python-dotenv requests beautifulsoup4 lxml markdownify gitpython pycurl zstandard neo4j-python-driver
+conda activate rag
+python -m pip install DrissionPage
+```
+
+Check the available [PyTorch CPU](https://anaconda.org/conda-forge/pytorch-cpu) and [FAISS CPU](https://anaconda.org/conda-forge/faiss-cpu) builds for `linux-aarch64`. Skip CUDA, CAGRA, training and the optional search modules for the first run.
+
+#### HPC (optional, research only)
+
+Skip this section for a local installation. If you plan to benchmark on a cluster, use `conda env create -f environments/hpc.yml` and `conda activate rag`. Check `SCRATCH`, the allocated GPU and the paths in `profile/hpc.yaml` first. This profile selects `quantum_peft` and a separate workspace. Stage a corpus and a compatible model export before running it. Neither the laptop nor the Pi needs to connect to the cluster.
 
 ### Python environment (alternative: venv)
 
@@ -240,7 +280,7 @@ python -m pip install -r requirements.txt
 python -m pip install faiss-cpu spacy filelock python-dotenv
 ```
 
-The requirements file is not a complete lockfile for every optional component. Install optional packages for the workflows you actually use (see the relevant sections). On ARM or a platform without compatible wheels, some packages, especially TurboVec and FAISS, may need a supported alternative build. The main entry point imports index modules at startup even when a particular migration flag is off.
+The requirements file is not a complete lockfile for every optional component. Install optional packages for the workflows you actually use (see the relevant sections). On ARM or a platform without compatible wheels, some packages, especially TurboVec and FAISS, may need a supported alternative build. The original entry point imports optional packages at startup. See [Troubleshooting](#troubleshooting) if `--help` fails.
 
 ### Windows
 
@@ -276,13 +316,12 @@ python -m pip install faiss-cpu spacy filelock python-dotenv
 ### Installation sanity check
 
 ```shell
-python --version
-python -c "import sqlite3, numpy, torch, faiss, spacy, turbovec, neo4j; print('SQLite:', sqlite3.sqlite_version); print('FAISS:', faiss.__version__); print('CUDA:', torch.cuda.is_available())"
-python -c "import sqlite3; c=sqlite3.connect(':memory:'); c.execute('CREATE VIRTUAL TABLE test USING fts5(text)'); print('FTS5 OK')"
-python -m pip check
+python -c "import sys, sqlite3, torch, faiss; print(sys.executable); print('Torch', torch.__version__, 'CUDA', torch.cuda.is_available()); print('FAISS', faiss.__version__); sqlite3.connect(':memory:').execute('CREATE VIRTUAL TABLE t USING fts5(text)'); print('FTS5 OK')"
+python rag/main.py --help
+python rag/test.py --help
 ```
 
-If dependency installation fails, resolve the error before starting a corpus build. Package availability depends on operating system and architecture.
+Both help commands should print their arguments without starting a crawl. `CUDA False` is expected on the Pi. If a help command fails, fix the import first.
 
 ### Ollama server setup
 
@@ -302,7 +341,7 @@ irm https://ollama.com/install.ps1 | iex
 
 Start `ollama serve` in a separate terminal if Ollama is not already running. On a Linux system service installation, use `sudo systemctl start ollama` instead.
 
-Pull the models configured for the basic pipeline:
+For the laptop, pull the answering and embedding models.
 
 ```shell
 ollama pull llama3.2:3b
@@ -310,10 +349,12 @@ ollama pull snowflake-arctic-embed2:568m
 ollama list
 ```
 
-For the Raspberry Pi profile, the configured embedding model is different:
+On the Raspberry Pi, run these commands instead. You can skip the first model if you are only embedding.
 
 ```shell
+ollama pull llama3.2:3b
 ollama pull all-minilm:latest
+ollama list
 ```
 
 Verify the server at the default address `http://localhost:11434`.
@@ -403,7 +444,7 @@ Return to the RAG repository root before running its Python scripts.
 
 ### FAISS installation (optional source build)
 
-The supplied Conda environment already installs CPU FAISS. If a source build is necessary, install the compiler and BLAS dependencies:
+The device environments already include FAISS. Skip the source build if your import works. If a source build is necessary, install the compiler and BLAS dependencies:
 
 ```shell
 sudo apt install -y git cmake build-essential pkg-config python3-dev libopenblas-dev liblapack-dev swig
@@ -417,7 +458,7 @@ Follow the [FAISS installation guide](https://github.com/facebookresearch/faiss/
 
 ### Enable NVIDIA CUDA acceleration (optional)
 
-The supplied [`environment.yml`](environment.yml) explicitly installs CPU PyTorch (`pytorch=2.10.*=*cpu*`) and CPU FAISS. This is intentional so the default environment can run without an NVIDIA GPU. CUDA is optional and must be configured separately. The instructions below target NVIDIA GPU systems running Windows or Linux; Raspberry Pi, AMD and Intel GPUs should not use this CUDA setup.
+The root `environment.yml` uses CPU PyTorch and CPU FAISS. The Linux laptop profile uses `environments/default.yml` for CUDA and FAISS with cuVS. Skip this section on the Raspberry Pi.
 
 #### 1. Install and verify the NVIDIA driver
 
@@ -435,40 +476,15 @@ For RTX 50-series (Blackwell) GPUs, use a build that supports the GPU architectu
 
 #### 2. Enable CUDA in a Conda environment (recommended)
 
-Keep the original CPU environment intact. Copy `environment.yml` to `environment_cuda.yml` (do not edit the original), change `name: rag` to `name: rag-cuda`, and replace the CPU PyTorch dependency:
-
-```yaml
-  - pytorch=2.10.*=*cpu*
-```
-
-with the following entries under the existing `dependencies` list:
-
-```yaml
-  - pytorch-gpu=2.10.*
-  - cuda-version=12
-  - cupy
-```
-
-Keep the `conda-forge` channel and `faiss-cpu=1.14.3` dependency unchanged. The CUDA 12 major-version constraint lets the solver select a compatible minor version; verify that the selected build supports your GPU (12.8 or newer for Blackwell). A more specific pin, e.g. `cuda-version=12.9`, can be used if compatible builds exist for your platform and driver. Do not keep both CPU and GPU PyTorch specifications in the file.
-
-From the repository root:
+Activate the laptop environment you created above. Verify PyTorch and the FAISS build separately.
 
 ```shell
-conda env create -f environment_cuda.yml
-conda activate rag-cuda
+conda activate rag
+python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+python -c "import faiss; print(faiss.get_compile_options()); print('GPUs', faiss.get_num_gpus()); print('CAGRA', hasattr(faiss,'GpuIndexCagra'), 'Dataset', hasattr(faiss,'Dataset'))"
 ```
 
-If Conda cannot solve the environment, check available builds using:
-
-```shell
-conda search -c conda-forge "pytorch-gpu=2.10.*"
-conda info
-```
-
-Package availability varies by platform, Python version and CUDA version. Do not force an incompatible solver result or install pip PyTorch over Conda PyTorch. Refer to [conda-forge CUDA packages](https://conda-forge.org/docs/user/cuda/) and [CuPy installation](https://docs.cupy.dev/en/stable/install.html). Use the venv alternative below if the required Conda build is unavailable.
-
-> [!NOTE]
-> Use `environment_cuda.yml` when updating this GPU environment. Updating it with the original `environment.yml` can reinstall CPU PyTorch.
+For CAGRA you need a visible NVIDIA GPU and both FAISS checks must print `True`. If either is missing, set `faiss.index_mode: hnsw` in `profile/default.yaml`. Ollama can still use your GPU. Installing `faiss-cpu` over the GPU build can break this environment.
 
 #### 3. Alternative installation using pip and venv
 
@@ -543,7 +559,7 @@ These batch sizes are conservative starting values, not hardware requirements. I
 | NLP graph | `neo4j.nlp.device: cuda` or `auto`; CuPy required for GPU execution |
 | Ollama | GPU acceleration is managed by the Ollama server |
 | llama.cpp | Requires a CUDA-enabled build and server GPU-offload options |
-| FAISS | Remains CPU-based with the supplied `faiss-cpu` dependency |
+| FAISS | `cagra` builds on GPU and exports a CPU HNSW index. The other modes here build on CPU. |
 | SQLite / FTS5 / Neo4j | Installing CUDA does not move database operations to GPU |
 
 `runtime.accelerator` is not a global PyTorch CUDA switch. Device settings are component-specific. An explicit `cuda` request should be used only after the corresponding GPU test succeeds. To return to CPU execution, set the three `device` fields above to `cpu` and use `en_core_web_sm` for the graph if lower memory usage is desired.
@@ -570,7 +586,7 @@ If CUDA is unavailable, check the active Python executable, driver, PyTorch buil
 
 The repository includes [`setup.sh`](setup.sh) and [`setup.ps1`](setup.ps1) for installing tools, cloning/updating the repository, creating/updating Conda, starting Ollama, and pulling models.
 
-Review the scripts before running them. They use a repository location under the user's Documents directory and pull several large models. The Linux script has `RUN_SPLADE_MIGRATION=true` and `RUN_DATASET_CREATION=true` by default; set both to `false` in the script for a setup-only run. The scripts are not required for manual installation.
+For the device-specific environments above, use the manual commands. The setup scripts use the root environment file. Review the scripts before running them. They use a repository location under the user's Documents directory and pull several large models. The Linux script has `RUN_SPLADE_MIGRATION=true` and `RUN_DATASET_CREATION=true` by default; set both to `false` in the script for a setup-only run. The scripts are not required for manual installation.
 
 ```shell
 bash setup.sh
@@ -584,43 +600,21 @@ bash setup.sh
 
 The base configuration is [`rag/config.yaml`](rag/config.yaml). The main pipeline also supports device-specific profiles through [`rag/core/config.py`](rag/core/config.py).
 
-### Important first-run compatibility fixes
-
-The current source is under development. Before the first run, fix the profile path mismatch below. Graph and PEFT-specific compatibility notes are provided in their respective sections. These are required source changes/workarounds, not additional command-line flags.
-
-The repository contains `profile/default.yaml`, `profile/hpc.yaml`, and `profile/rpi.yaml`, while the loader currently expects `rag/config_default.yaml`, `rag/config_hpc.yaml`, and `rag/config_rpi5.yaml`.
-
-Either fix the profile lookup in `load_config()` or copy the files to the expected locations. For example, from the repository root:
-
-Linux:
-
-```shell
-cp profile/default.yaml rag/config_default.yaml
-cp profile/hpc.yaml rag/config_hpc.yaml
-cp profile/rpi.yaml rag/config_rpi5.yaml
-```
-
-Windows:
-
-```powershell
-Copy-Item profile/default.yaml rag/config_default.yaml
-Copy-Item profile/hpc.yaml rag/config_hpc.yaml
-Copy-Item profile/rpi.yaml rag/config_rpi5.yaml
-```
-
-Edit the copies in `rag/` when following this approach.
-
 ### Dynamic configuration profiles
 
-| Profile | Intended hardware | Embedding provider in supplied profile |
-| --- | --- | --- |
-| `default` | Desktop / laptop | Ollama, Snowflake Arctic Embed |
-| `rpi5` | Raspberry Pi / low-resource CPU | Ollama, MiniLM |
-| `hpc` | HPC / SLURM | `quantum_peft` |
+Use `environments/` for installing packages and `profile/` for changing settings. Keep shared settings in `rag/config.yaml`. Both entry points load the profile directly.
 
-The profile selection priority is `--PROFILE`, then `RAG_PROFILE`, then `hpc` if `SLURM_JOB_ID` exists, otherwise `default`. Nested YAML mappings are merged with the base configuration. Source-specific overrides use the `source_overrides` mapping and preserve the other source entries.
+| Device | Conda file | Settings | Main pipeline | QnA |
+| --- | --- | --- | --- | --- |
+| Laptop | `environments/default.yml` | [default.yaml](profile/default.yaml) | `--PROFILE=default` | `--profile default` |
+| Raspberry Pi 5 | `environments/rpi.yml` | [rpi.yaml](profile/rpi.yaml) | `--PROFILE=rpi5` | `--profile rpi5` |
+| HPC (research only) | `environments/hpc.yml` | [hpc.yaml](profile/hpc.yaml) | `--PROFILE=hpc` | `--profile hpc` |
 
-The main pipeline supports these environment variables:
+The Pi file is named `rpi.yaml` and the argument is `rpi5`. Use the same profile every time you run either script. The command line takes priority over `RAG_PROFILE`. Without either, a SLURM job selects `hpc` and other runs select `default`.
+
+The loader merges nested settings. For example, changing `peft.lora.r` leaves the other LoRA settings in place. Use `source_overrides` to edit a source by name. Replacing `sources` replaces the whole list. `--CONFIG` in `main.py` and `--config` in `test.py` select a different base file. The profile still applies.
+
+Optional environment variables override the corresponding settings.
 
 | Variable | Overrides |
 | --- | --- |
@@ -632,24 +626,31 @@ The main pipeline supports these environment variables:
 | `RAG_OLLAMA_EMBEDDING_MODEL` | `ollama.embedding_model` |
 | `RAG_OLLAMA_URL` | `ollama.base_url` |
 
-The `hpc` profile requires `SCRATCH` to be defined or its primary path to be edited. For a normal non-HPC installation choose `default` or `rpi5`.
 
-> [!NOTE]
-> Currently `rag/test.py` and several Kaggle/fine-tuning tools read YAML directly rather than through the dynamic profile loader. `RAG_PROFILE` and `RAG_STORAGE_ROOT` do not automatically affect those entry points. Use an explicit, effective YAML for tools with `--config`; for tools with a hardcoded `rag/config.yaml`, make that base file match the desired corpus and settings before running them. Do not assume a QnA test uses the last profile selected by `main.py`.
-
-One way to create an effective configuration for QnA testing (after fixing the profile filenames):
+Some standalone dataset and training tools read one YAML file. Only for the examples using `rag/config_effective.yaml`, save a merged copy and regenerate it whenever you change the settings.
 
 ```shell
 python -c "from rag.core.config import load_config; import yaml; from pathlib import Path; Path('rag/config_effective.yaml').write_text(yaml.safe_dump(load_config('default'), sort_keys=False), encoding='utf-8')"
 ```
 
-Recreate it after changing the profile or relevant environment variables. The example selects `default`; use the correct profile for your device.
+Keep this local copy out of Git. You can skip it for `main.py` and `test.py`.
 
 ### Storage setup
 
 Before using the Python script, configure the data directory. The storage resolver uses the primary root if it already exists and is writable (and the optional `primary_mount` is valid). Otherwise, it tries the secondary root, creating it if needed.
 
-Example Linux configuration in the selected profile:
+On the laptop the primary root is `$HOME/Documents/Genshin-Wiki-RAG-Ollama`. On the Pi it is `/mnt/ssd/genshin_rag`. Both fall back to `$HOME/genshin_rag`. If your clone is elsewhere, change `storage.primary_root` to the folder you actually use. The pipeline adds `data/genshin_rag.db` to that folder.
+
+On the Pi, check the SSD before creating the folder. If you use another mount point, change both the command and the profile.
+
+```shell
+mountpoint /mnt/ssd && mkdir -p /mnt/ssd/genshin_rag
+df -h /mnt/ssd
+```
+
+If the mount check fails, mount the SSD first. You can also set `storage.primary_mount: /mnt/ssd` to check the mount before selecting the primary root. If you get a permission error, give your own account write access to the project folder. Check the path in the log before starting a long job. An unexpected empty database usually means you selected a different root. If you set `primary_mount`, the mount check also applies if you override the storage root for a trial.
+
+Example Linux configuration in the selected profile
 
 ```yaml
 storage:
@@ -701,48 +702,52 @@ Not every configuration path is storage-relative: graph catalog paths are relati
 
 ### Recommended first local configuration
 
-For an initial local run without optional graph or large-model stages, merge these values into the base and/or selected profile. These are partial YAML sections; preserve the other keys.
+Edit the existing keys in your profile. Keep the remaining settings. Avoid adding a second `faiss:` or `retrieval:` section lower down in the same file.
+
+| Setting | Laptop (`default`) | Pi 5 (`rpi5`) |
+| --- | --- | --- |
+| Embedding model | `snowflake-arctic-embed2:568m` | `all-minilm:latest` |
+| Answer model | `llama3.2:3b` | `llama3.2:3b` |
+| Supplied FAISS mode | `cagra` | `ivf_sq` with `sq8` |
+| Suggested first run | `hnsw` | `flat_ip` for a small sample |
+| Retriever for the first run | `hybrid` | `hybrid` |
+
+For the laptop, start with FAISS and BM25. This avoids loading extra models while you check the database. You can turn the other options back on individually after building their indexes.
 
 ```yaml
-runtime:
-  embedding_provider: ollama
-  qa_provider: ollama
-  faiss_expected_model: runtime
-  faiss_model_mismatch: error
-
-ollama:
-  base_url: http://localhost:11434
-  embedding_model: snowflake-arctic-embed2:568m
-  qa_model: llama3.2:3b
+faiss:
+  index_mode: hnsw
+  metric: cosine
 
 embedding_workspace:
   enabled: false
+  snapshot_mode: full
+  build_turbovec: false
 
-quantum_peft:
-  auto_prepare: false
+retrieval:
+  default_retriever: hybrid
 
-neo4j:
-  enabled: false
+reranker:
+  mode: feature
 
-query_decomposition:
-  enabled: false
-
-query_expansion:
-  enabled: false
-
-multi_hop:
-  enabled: false
-
-hyde:
-  enabled: false
-
-unsupported_claim_detection:
-  enabled: false
+splade: {enabled: false}
+neo4j: {enabled: false}
+multi_hop: {enabled: false}
+query_decomposition: {enabled: false}
+query_expansion: {enabled: false}
+hyde: {enabled: false}
+unsupported_claim_detection: {enabled: false}
 ```
 
-The supplied base `faiss_expected_model` is `kaggle`, so change it to `runtime` when indexing and querying locally generated embeddings. It is not safe to ignore model mismatches: even embeddings with identical dimensions may be incompatible.
+The Pi already uses the lighter settings. Keep `runtime.embedding_provider: ollama` on both devices for these examples. For a small test, change only `faiss.index_mode` to `flat_ip`. For a larger corpus see [FAISS migration and audit](#faiss-migration-and-audit). If the Pi runs low on RAM, reduce `threading.embed_batch_size` from `8` to `4` or `2`. Keep `threading.embed_workers: 1`. Stop other model jobs before retrying.
 
-Keep workspaces disabled while crawling and repairing the canonical database. The Pi profile changes the embedding model; do not use it to append MiniLM vectors to a corpus already embedded with Snowflake. Use separate storage or model-specific workspaces.
+Check the merged settings without starting a crawl. Change `rpi5` to `default` for the laptop.
+
+```shell
+python -c "from rag.core.config import load_config; c=load_config('rpi5'); print(c['_active_profile'], c['runtime']['embedding_provider'], c['ollama']['embedding_model'], c['faiss']['index_mode'], c['embedding_workspace']['enabled']); print(c['storage'])"
+```
+
+For a new crawl leave `embedding_workspace.enabled: false`. For a second model on existing text, follow [Embed an existing database](#embed-an-existing-database) before running any repair or crawl.
 
 ### Frequently changed configuration sections
 
@@ -766,7 +771,7 @@ Keep workspaces disabled while crawling and repairing the canonical database. Th
 | `dataset_creation`, `dataset_validation`, `dataset_split`, `peft` | Research and training |
 | `logging` | Log level and rotating log file (null for console only) |
 
-The base chunk configuration is `chunk_size: 2500`, `chunk_overlap: 1500`, `max_embed_chars: 2500`, `min_embed_chars: 100`, and `archive_raw: true`. These are character-based limits, not the encoder's token limit. A model can truncate text further. Changing chunking or embedding preprocessing may require corpus/index rebuilding; preserve the original corpus for research.
+The base chunk configuration is `chunk_size: 2500`, `chunk_overlap: 500`, `max_embed_chars: 2500`, `min_embed_chars: 100`, and `archive_raw: true`. These are character-based limits, not the encoder's token limit. A model can truncate text further. Changing chunking or embedding preprocessing may require corpus/index rebuilding; preserve the original corpus for research.
 
 ## Usage
 
@@ -780,11 +785,16 @@ All boolean flags in `main.py` take a value (for example `--DB_CRAWL=False`). Ac
 
 ### Main pipeline arguments
 
+The examples below use `default` for the laptop. For the Pi, add `--PROFILE=rpi5` to any main command without a profile or replace `--PROFILE=default`. Only run optional stages you installed.
+
 | Argument | Default | Function |
 | --- | --- | --- |
 | `--PROFILE` | None (automatic) | `default`, `rpi5`, or `hpc` |
 | `--CONFIG` | None | Alternative base YAML; the selected profile is still applied |
 | `--BACKEND` | None | Embedding backend override: `ollama`, `llamacpp`, `llama.cpp`, `quantum_peft` |
+| `--FINETUNE_MODE` | `peft.mode` | Select `lora` or `dvora` for the embedding adapter |
+| `--FINETUNE_EMBED` | False | Train the selected embedding adapter |
+| `--USE_FINETUNE_MODEL` | False | Load the selected export and prepare its embedding workspace |
 | `--DB_CRAWL` | True | Fetch enabled sources, clean/chunk documents and embed new/changed chunks |
 | `--DB_AUDIT` | True | Audit database integrity |
 | `--DB_REPAIR` | True | Repair missing active chunks or embeddings |
@@ -815,29 +825,115 @@ All boolean flags in `main.py` take a value (for example `--DB_CRAWL=False`). Ac
 
 ### First run (crawl + local embedding + index)
 
-For a new installation, use the first local configuration above. Optionally set a small `max_pages` in the wiki source and disable other sources temporarily for a smoke test. Restore the intended source settings for the full corpus; check the source-specific crawl state before expanding a limited run.
+Use this if you have **no database yet**. Choose one machine. If the laptop already has your corpus, you can skip straight to [Copy the database to the Raspberry Pi](#copy-the-database-to-the-raspberry-pi).
 
-Start Ollama and run:
+#### Try a small crawl first
 
-```shell
-python rag/main.py --PROFILE=default --DB_CRAWL=True --DB_REPAIR=True --DB_AUDIT=True --FTS_INIT=True --PARENT_INIT=True
+For a quick check, merge these settings into `source_overrides` in the selected profile. This limits the Wiki pages fetched after title discovery. Listing titles can still take time.
+
+```yaml
+source_overrides:
+  genshin_wiki:
+    enabled: true
+    max_pages: 25
+    crawl_workers: 1
+    rate_limit_s: 2.0
+  kqm_tcl: {enabled: false}
+  kqm_news: {enabled: false}
+  game8: {enabled: false}
+  genshin_gg: {enabled: false}
 ```
 
-Build the dense FAISS index:
+For a trial, start with a new, empty folder. For example, run `mkdir -p "$HOME/rag-trial"` and `export RAG_STORAGE_ROOT="$HOME/rag-trial"` in the same terminal before the test. Keep this setting for both commands. `main.py` stores the Wiki crawl timestamp beside the database in `fandom_last_run.txt`, so a fresh folder keeps both separate.
+
+#### Laptop
 
 ```shell
-python rag/main.py --PROFILE=default --DB_CRAWL=False --DB_REPAIR=False --DB_AUDIT=False --FAISS_MIGRATE=True --FAISS_AUDIT=True
+python rag/main.py --PROFILE=default --FAISS_MIGRATE=True --FAISS_AUDIT=True
+python rag/test.py --profile default --retriever hybrid --question "What is a Shrine of Depths?"
 ```
 
-Generate `rag/config_effective.yaml` as shown above, then test:
+#### Raspberry Pi 5
 
 ```shell
-python rag/test.py --config rag/config_effective.yaml --retriever hybrid --question "What is Zhongli's signature weapon?"
+python rag/main.py --PROFILE=rpi5 --FAISS_MIGRATE=True --FAISS_AUDIT=True
+python rag/test.py --profile rpi5 --retriever hybrid --question "What is a Shrine of Depths?"
 ```
 
-A new database may require a long crawl and embedding run. Do not assume a failed or interrupted operation generated a complete corpus.
+The first command crawls, chunks and embeds the text, runs repair and audit, syncs FTS5 and parent records, then builds and checks FAISS. Look for `[FAISS_AUDIT] FAISS integrity OK` and a nonzero vector count before asking questions. Use a question about one of the pages you actually fetched. For an existing index, see [Update an existing corpus](#update-an-existing-corpus).
+
+After the trial, remove the temporary `max_pages` limit, restore the sources you want and run `unset RAG_STORAGE_ROOT` if you used the test folder. Confirm the real storage path. Repeat the first command for a new database, or use [Update an existing corpus](#update-an-existing-corpus) if you are keeping the same database and model.
+
+### Copy the database to the Raspberry Pi
+
+You only need to crawl once. The laptop and Pi can use the same text while keeping separate vectors. This copy is for local retrieval. Keep crawling on the laptop. Stop writers before taking a backup. Use the path printed by the laptop run and choose a new backup filename.
+
+```shell
+DB="$HOME/Documents/Genshin-Wiki-RAG-Ollama/data/genshin_rag.db"
+BACKUP="$HOME/genshin-snapshot.db"
+if [ -f "$DB" ] && [ ! -e "$BACKUP" ]; then
+  sqlite3 -readonly "$DB" ".backup '$BACKUP'" && sqlite3 -readonly "$BACKUP" "PRAGMA quick_check;"
+else
+  echo "Check the database path and choose a new backup filename."
+fi
+```
+
+Make sure the backup command succeeded and the file is new. After you see `ok`, transfer the snapshot to your Pi using a USB drive or `scp`. For example, replace `pi@raspberrypi.local` with your actual SSH login.
+
+```shell
+scp "$BACKUP" pi@raspberrypi.local:~/genshin-snapshot.db
+```
+
+On the Pi, check the mount and destination first. This example installs the snapshot only if the destination is empty.
+
+```shell
+ROOT=/mnt/ssd/genshin_rag
+mountpoint /mnt/ssd && mkdir -p "$ROOT/data" && cp -n "$HOME/genshin-snapshot.db" "$ROOT/data/genshin_rag.db"
+sqlite3 -readonly "$ROOT/data/genshin_rag.db" "PRAGMA quick_check; SELECT COUNT(*) FROM chunks WHERE is_active=1;"
+```
+
+`cp -n` skips an existing file. If you already have a Pi database, select another storage root for the copy. Confirm the row count is the one you expect. Leave room for the snapshot, workspace database and index. You can leave the laptop's FAISS files on the laptop.
+
+### Embed an existing database
+
+Use this when you have saved chunks and want another embedding model. For example, your laptop uses Snowflake and you want MiniLM on the Pi. Keep the original database at `<STORAGE_ROOT>/data/genshin_rag.db`. The pipeline reads active chunks, so the original pages do not need to be downloaded again.
+
+1. Set the desired `ollama.embedding_model` and FAISS mode in your profile. Make sure `ollama list` includes that model. Enable a full workspace in the same profile.
+
+```yaml
+embedding_workspace:
+  enabled: true
+  snapshot_mode: full
+  build_turbovec: false
+```
+
+2. Run the following on the Pi. On the laptop replace `rpi5` with `default` in all three commands.
+
+```shell
+python rag/main.py --PROFILE=rpi5 --EMBED_ONLY=True --BACKEND=ollama
+```
+
+3. Build and check FAISS. Normal workspace activation builds the index automatically. Keep the same model and profile.
+
+```shell
+python rag/main.py --PROFILE=rpi5 --DB_CRAWL=False --DB_REPAIR=False --DB_AUDIT=False --FAISS_AUDIT=True
+```
+
+4. Ask a question using that workspace.
+
+```shell
+python rag/test.py --profile rpi5 --retriever hybrid --question "Who is Furina?"
+```
+
+**Why two pipeline commands?** `--EMBED_ONLY=True` stops after writing vectors. It ignores migration flags. If you want one command to embed and build FAISS, skip step 2 and run step 3 with the workspace enabled. Leave it enabled when querying.
+
+Look for `[EMBED] Workspace:` in the log. The generated files are under `data/embedding_workspaces/<digest>/`. You should see `genshin_rag.db`, `faiss/current/index.faiss` and, after the index build, `ready.json`. Repeating the embedding command can resume missing vectors. Changing the source database, model, preprocessing or index settings can select a new folder. Keep the source stable during the run.
+
+To update the original text, go back to the original machine and model with the workspace disabled. Never run repair with MiniLM against a database containing Snowflake embeddings. A matching vector length alone does not mean two models are interchangeable.
 
 ### Update an existing corpus
+
+For a laptop database with the original encoder, leave `embedding_workspace.enabled: false`. Back up the database first. The overwrite flag replaces the current FAISS index. For a Pi native crawl, select `--PROFILE=rpi5` instead.
 
 ```shell
 python rag/main.py --PROFILE=default --DB_CRAWL=True --DB_REPAIR=True --DB_AUDIT=True --FTS_SYNC=True --PARENT_SYNC=True --FAISS_MIGRATE=True --FAISS_OVERWRITE=True --FAISS_AUDIT=True
@@ -855,8 +951,26 @@ Repair requires a working embedding backend for missing embeddings. It is not a 
 
 ### FAISS migration and audit
 
+Choose `faiss.index_mode` in your device profile before building the index.
+
+| Mode | When to use it |
+| --- | --- |
+| `flat_ip` | Small test or exact search with normalized vectors and cosine similarity |
+| `flat_l2` | Exact Euclidean search with an L2 metric |
+| `hnsw` | CPU graph search on the laptop, no GPU build required |
+| `ivf_flat` | Search a subset of clusters while storing full vectors |
+| `ivf_sq` | Reduce vector storage on the Pi. Choose `sq4`, `sq6`, `sq8` or `sqfp16` |
+| `ivf_sqfp16` | IVF with half-precision scalar quantization |
+| `cagra` | Build on an NVIDIA GPU with cuVS and export to CPU HNSW for search |
+
+The Pi uses `nlist: 512`, `nprobe: 16` and `sq_type: sq8`. IVF requires at least as many vectors as clusters. Use `flat_ip` for small tests. For a full build allow considerably more training vectors than clusters. Compare results against exact search before tuning `nprobe`.
+
+The laptop CAGRA settings use a graph degree of 64 and an intermediate degree of 128. The builder requires more than 128 vectors with these settings and an even graph degree. Allow room for the full float32 matrix in system RAM plus GPU working memory. If your FAISS build lacks cuVS or `Dataset`, choose `hnsw`.
+
+To replace only the index for an existing database using the same model, leave the workspace disabled and run the following. Substitute `--PROFILE=rpi5` on the Pi.
+
 ```shell
-python rag/main.py --DB_CRAWL=False --DB_REPAIR=False --DB_AUDIT=False --FAISS_MIGRATE=True --FAISS_OVERWRITE=True --FAISS_AUDIT=True
+python rag/main.py --PROFILE=default --DB_CRAWL=False --DB_REPAIR=False --DB_AUDIT=False --FAISS_MIGRATE=True --FAISS_OVERWRITE=True --FAISS_AUDIT=True
 ```
 
 ### TurboVec migration and audit
@@ -871,7 +985,7 @@ TurboVec uses the dense embeddings already stored in SQLite. `turbovec.model_sou
 
 SPLADE is different from dense-vector migration. It uses the configured Hugging Face sparse model (base: `naver/splade-v3`) to encode chunk text independently of existing SQLite embeddings.
 
-Ensure `splade.enabled: true`. Set `splade.device: cpu` on CPU-only machines; the default desktop profile requests CUDA.
+Ensure `splade.enabled: true`. Set `splade.device: cpu` on CPU-only machines; the laptop profile uses `auto`.
 
 ```shell
 python rag/main.py --DB_CRAWL=False --DB_REPAIR=False --DB_AUDIT=False --SPLADE_MIGRATE=True --SPLADE_OVERWRITE=True
@@ -908,7 +1022,7 @@ Remove SPLADE or graph flags if those stages are not configured. Do not run a fu
 After building the required indexes, use [`rag/test.py`](rag/test.py) to ask questions:
 
 ```shell
-python rag/test.py --config rag/config_effective.yaml --question "What materials are needed to ascend Zhongli?"
+python rag/test.py --profile default --retriever hybrid --question "What materials are needed to ascend Zhongli?"
 ```
 
 ### QnA arguments
@@ -916,12 +1030,14 @@ python rag/test.py --config rag/config_effective.yaml --question "What materials
 | Argument | Default | Function |
 | --- | --- | --- |
 | `--question` | Required | Question to retrieve and answer |
-| `--config` | `rag/config.yaml` | YAML configuration read directly |
-| `--retriever` | `hybrid` | Retrieval method |
+| `--config` | `rag/config.yaml` | Base YAML loaded before the profile |
+| `--profile` | Automatic | `default`, `rpi5` or `hpc` |
+| `--retriever` | `retrieval.default_retriever` | Choose a retriever from the table below |
 | `--direct_top_k` | 12 | Requested direct-context retrieval depth |
 | `--broad_top_k` | 60 | Requested broad-context retrieval depth |
 | `--summarize_batch_size` | 8 | Batch size for broad-context summarization |
-| `--backend` | None | Embedding backend override: `ollama`, `llamacpp`, `llama.cpp` |
+| `--backend` | None | `ollama`, `llamacpp`, `llama.cpp` or `finetune` |
+| `--finetune` | `peft.mode` | Select `lora` or `dvora` with `--backend finetune` |
 
 The answer generator is controlled separately by `runtime.qa_provider`. For HQ-PEFT retrieval, configure the provider in YAML and omit `--backend`.
 
@@ -948,14 +1064,14 @@ The answer generator is controlled separately by `runtime.qa_provider`. For HQ-P
 
 HyDE generates a hypothetical document to improve retrieval; it is not itself a factual source. Some channels can be disabled or used conditionally through configuration. A hybrid name does not guarantee that all its components have been built or activated.
 
-The parser also lists `hyde` as a standalone choice, but the current retrieval dispatcher does not implement a standalone `hyde` branch. Use `hybrid_hyde` instead. Other internal fusion names are not exposed by this CLI.
+For HyDE, use `hybrid_hyde` or another hybrid option in the table.
 
 Examples:
 
 ```shell
-python rag/test.py --config rag/config_effective.yaml --retriever bm25 --question "Where is Windrise?"
-python rag/test.py --config rag/config_effective.yaml --retriever hybrid --direct_top_k 20 --question "What is Zhongli's signature weapon?"
-python rag/test.py --config rag/config_effective.yaml --retriever hybrid_graph --question "Who created Albedo?"
+python rag/test.py --profile default --retriever bm25 --question "Where is Windrise?"
+python rag/test.py --profile default --retriever hybrid --direct_top_k 20 --question "What is Zhongli's signature weapon?"
+python rag/test.py --profile default --retriever hybrid_graph --question "Who created Albedo?"
 ```
 
 The last example requires a populated compatible Neo4j graph and `neo4j.enabled: true`.
@@ -1012,6 +1128,18 @@ python -m spacy download en_core_web_trf
 ```
 
 The transformer package must be compatible with your installed spaCy version. `en_core_web_trf` is a trained NLP pipeline, unlike a raw RoBERTa checkpoint. Raw Hugging Face model IDs such as `FacebookAI/roberta-large` cannot simply be passed to `spacy.load()`. The graph module does not require an Ollama extraction model.
+
+### Graph compatibility fixes for this revision
+
+Skip this section for normal embedding. Keep `neo4j.enabled: false` for a local FAISS and BM25 run.
+
+Before using `--GRAPH_SYNC=True`, check these items in `rag/graph/`.
+
+- In `entity_catalog.py`, use `neo4j.entity_catalog.path` for the generated file. Keep it separate from the seed `entities.yaml`.
+- In `build_graph.py`, the signature should reference `nlp.py`. Check that the relationship reader accepts the `relation` key written by the extractor.
+- In `extractor.py`, read the NLP settings under `neo4j.nlp` and pass the selected device to the NLP loader.
+
+Use a separate test graph with a small `--GRAPH_LIMIT` and `--GRAPH_PRUNE=False`. Check both mentions and actual relationships before a full run.
 
 ### Graph configuration
 
@@ -1146,7 +1274,7 @@ This repository includes custom retriever architectures in [`fine_tune/custom_pe
 
 ### Model setup
 
-Install the compatible scientific/quantum dependencies from `environment.yml`, and ensure `safetensors` is available. For a venv, the HQ workflow also requires PyTorch, Transformers, PennyLane and the relevant quantum simulator dependencies. The actual versions must match the exported checkpoint's architecture.
+Install the compatible scientific/quantum dependencies for your device, and ensure `safetensors` is available. For a venv, the HQ workflow also requires PyTorch, Transformers, PennyLane and the relevant quantum simulator dependencies. The actual versions must match the exported checkpoint's architecture.
 
 The repository does not contain trained model weights or a complete training/export notebook. Obtain a compatible export separately.
 
@@ -1162,13 +1290,13 @@ Example export directory:
 
 The metadata and selected weights must agree. For adapter exports, the matching pretrained base encoder must also be available. Do not use an ordinary causal-LM PEFT adapter as a custom HQ retriever export.
 
-Example configuration (base or effective YAML and relevant profile):
+Example settings for the selected profile
 
 ```yaml
 runtime:
   embedding_provider: quantum_peft
   qa_provider: ollama
-  faiss_expected_model: runtime
+retrieval:
   faiss_model_mismatch: error
 
 quantum_peft:
@@ -1191,7 +1319,7 @@ embedding_workspace:
 
 The loader reads `weights_kind` (plural), with `auto`, `adapter`, or `full`. The supplied base YAML currently uses `weight_kind` (singular); correct it if you want an explicit choice. Relative model directories are resolved from the storage root. Give each independent checkpoint a distinct model ID.
 
-If using the desktop profile, its `quantum_peft.device: cuda` and `auto_prepare: false` override the base values; adjust them for the intended execution. The supplied CPU PyTorch environment cannot satisfy an explicit CUDA request.
+The laptop profile uses `device: auto` and `auto_prepare: false`. Enable the workspace explicitly as shown above. Use `device: cpu` on the Pi and start with a small batch.
 
 ### Embedding-only execution
 
@@ -1225,16 +1353,16 @@ The workspace is stored under `<STORAGE_ROOT>/data/embedding_workspaces/<digest>
 
 Use `snapshot_mode: full` for normal QnA; `minimal` creates a reduced schema suited to dense embedding/benchmark use and lacks some lexical and document-context tables.
 
-Keep the same effective model and workspace configuration for embedding and query inference. For example, write the effective HQ configuration to `rag/config_effective.yaml`, then:
+Keep the same model and workspace settings in your profile when testing.
 
 ```shell
-python rag/test.py --config rag/config_effective.yaml --retriever faiss --question "Who created Albedo?"
+python rag/test.py --profile default --retriever faiss --question "Who created Albedo?"
 ```
 
 Workspace activation in QnA may build embeddings and indexes on the first invocation. It is not just a lightweight model load.
 
 > [!WARNING]
-> `main.py` resolves a local `db_path` before workspace activation, whereas index builders resolve the updated configuration. Some normal non-graph stages can therefore use the canonical database rather than the workspace. Until this is refactored, use the dedicated `EMBED_ONLY` workflow and workspace-aware QnA activation, avoid crawling/repairing during experimental runs, and verify the logged database and index paths. Do not mix embeddings of different models in one SQLite embeddings table.
+> For `--DB_AUDIT=True` check the path used by the SQLite audit. In the original code `main.py` resolves `db_path` before workspace activation. Resolve it again inside the `_hq_workspace_active` branch so the audit checks the workspace. Leave crawl and repair disabled when using a second model.
 
 For HPC, stage the corpus, model weights and Python environment before compute jobs, especially on nodes without internet access. Use separate workspaces for independent seeds. Do not share a writable SQLite database between machines or concurrent writers on a network filesystem.
 
@@ -1314,6 +1442,27 @@ Do not import results from a different corpus snapshot or model into an existing
 The repository includes dataset creation, dataset validation, train/validation splitting, causal-LM PEFT training, LambdaMART reranking, custom quantum retriever modules, and dense retrieval benchmark code.
 
 These research utilities are separate from normal corpus/graph synchronization. They are experimental and may need additional dependencies and integration fixes.
+
+### Train and use a LoRA or DVoRA embedding
+
+Skip this if you are using stock Ollama models. The `main.py` embedding route supports `lora` and `dvora`. The other adapter settings are for separate training routes. You can train on the laptop and reuse an export later.
+
+1. Check `peft.embedding` in `rag/config.yaml` and your profile. The two SFT files in `fine_tune/dataset/` contain 10,143 training rows and 533 validation rows. Point `train_split` and `val_split` at those files if you want to use them. Relative paths start from the storage root, so use absolute paths if your data is outside that folder.
+2. Supply the matching retrieval pairs in `pairs_file`. The default file is `fine_tune/data/clean/genshin_retrieval_clean.jsonl`. Supply it separately or set `pairs_file` to its location. The trainer matches `origin_record_id` to the split IDs and checks for shared positive documents. You need the retrieval pairs in addition to the two SFT files.
+3. Choose a new `run_id`. Check `peft.<mode>.r` and `alpha` in your profile. The laptop has LoRA `8/16` and DVoRA `64/8` (rank/alpha). `peft.embedding.training` overrides individual values in `peft.training`. Set `epochs` there for a short run if you do not want the shared 50 epochs.
+4. Train once, then prepare a workspace using your existing SQLite corpus. The two commands can also be combined by setting both Boolean flags to `True`.
+
+```shell
+python rag/main.py --PROFILE=default --FINETUNE_MODE=dvora --FINETUNE_EMBED=True
+python rag/main.py --PROFILE=default --FINETUNE_MODE=dvora --USE_FINETUNE_MODEL=True
+python rag/test.py --profile default --backend finetune --finetune dvora --retriever hybrid --question "Who is Furina?"
+```
+
+For LoRA, replace `dvora` with `lora` in all three commands. Skip the first command if the export already exists. Keep `--BACKEND` and `--EMBED_ONLY` out of both fine-tuning commands. These routes return before the normal crawl.
+
+The export goes to `data/models/classical_{mode}_{run_id}` by default. Keep `adapter.safetensors`, `quantum_config.json` and tokenizer files together. You still need the matching base encoder and Python dependencies. The adapter is loaded by the retriever. Ollama can continue answering questions.
+
+Use the Pi for inference only if the encoder fits. Copy the whole export folder, match the run ID and explicitly select the trained mode. The Pi profile defaults to LoRA and has `train_enabled: false`. Stock MiniLM is the easier starting point.
 
 ### Dataset creation
 
@@ -1625,15 +1774,25 @@ Make the script executable if necessary and replace the paths. Cron has a restri
 
 ## Troubleshooting
 
+If `--help` fails while importing a package like `bitsandbytes` or `turbovec`, the original entry points load optional modules at startup. For a minimal install, defer the training, graph, SPLADE, TurboVec, cross-encoder and LambdaMART imports until the corresponding feature is selected. The companion `embedding-fixes.patch` includes those changes, the Pi channel correction, the Pi training guard and the SQLite workspace audit fix. Apply it before creating the Pi environment. Leave the existing device profiles in place. If your checkout already includes the fixes, skip the patch.
+
+From the repository root with the patch saved there, check it before applying it. If the check fails, inspect your local changes first.
+
+```shell
+git apply --check embedding-fixes.patch && git apply embedding-fixes.patch
+```
+
+If Conda reports `HTTP 000` after solving, check your network and available disk space, then retry the same command. If it reports a dependency conflict during solving, check that you used the correct environment file. The laptop file uses a CPU build of Qiskit Aer alongside CUDA PyTorch and cuVS. Stock Ollama embedding does not require GPU Aer.
+
 | Problem | Things to check |
 | --- | --- |
-| Missing `config_default.yaml` or `config_rpi5.yaml` | Fix the profile filename mismatch described above |
+| Wrong profile | Use `--PROFILE=rpi5` in `main.py` and `--profile rpi5` in `test.py`. Check `profile/rpi.yaml` |
 | Wrong database or empty corpus | `[PATH]`/`[DB]` logs, primary root availability, profile and effective YAML |
 | `ModuleNotFoundError` | Active Python environment, missing optional dependency; use repository-root commands |
 | FAISS DLL/import error | Remove conflicting builds or use a clean Conda environment |
 | Ollama connection refused | Confirm server is running and the configured URL is reachable |
 | Ollama model not found | Check `ollama list` and all enabled model overrides |
-| CUDA unavailable | CPU PyTorch in supplied environment; install compatible GPU packages or choose CPU |
+| CUDA unavailable | Check the active environment and GPU driver. Use `hnsw` or `flat_ip` for CPU indexing |
 | Model identity/dimension mismatch | Match query encoder to stored embeddings and index; do not suppress the check |
 | SQLite missing embeddings | Run repair with the correct original embedding provider or rebuild in a separate workspace |
 | FTS5 missing or stale | Initialize/rebuild FTS and verify SQLite supports FTS5 |
@@ -1644,17 +1803,18 @@ Make the script executable if necessary and replace the paths. Cron has a restri
 | Graph sync creates mentions but no facts | Fix `relation`/`type` output mismatch; review actual rules/catalog |
 | Neo4j authentication failure | Verify `.env` or exported password, URI and database |
 | Graph sync skipped | `neo4j.enabled` is false in the selected profile |
-| QnA selects unexpected model/profile | `test.py` reads YAML directly; use the effective YAML |
+| QnA selects unexpected model/profile | Pass the same profile on both commands and check the overrides in your shell |
 | PEFT path argument error | Apply the path-helper fix in the PEFT section |
 | Benchmark corpus mismatch | Use the same immutable corpus used to create the fixed test set |
 
-Useful database checks (substitute the resolved path):
+Check the database path shown in the log. For a workspace run, use the copy inside the workspace. The last query should return `0` after embedding.
 
 ```shell
-sqlite3 /path/to/genshin_rag.db "PRAGMA integrity_check;"
-sqlite3 /path/to/genshin_rag.db "SELECT source, COUNT(*) FROM docs WHERE COALESCE(status,1)=1 GROUP BY source;"
-sqlite3 /path/to/genshin_rag.db "SELECT COUNT(*) FROM chunks WHERE is_active=1;"
-sqlite3 /path/to/genshin_rag.db "SELECT dims, COUNT(*) FROM embeddings GROUP BY dims;"
+sqlite3 -readonly /path/to/genshin_rag.db "PRAGMA integrity_check;"
+sqlite3 -readonly /path/to/genshin_rag.db "SELECT source, COUNT(*) FROM docs WHERE COALESCE(status,1)=1 GROUP BY source;"
+sqlite3 -readonly /path/to/genshin_rag.db "SELECT COUNT(*) FROM chunks WHERE is_active=1;"
+sqlite3 -readonly /path/to/genshin_rag.db "SELECT dims, COUNT(*) FROM embeddings GROUP BY dims;"
+sqlite3 -readonly /path/to/genshin_rag.db "SELECT COUNT(*) FROM chunks c JOIN docs d ON d.doc_id=c.doc_id LEFT JOIN embeddings e ON e.chunk_id=c.chunk_id WHERE c.is_active=1 AND COALESCE(d.status,1)=1 AND e.chunk_id IS NULL;"
 ```
 
 Different embedding dimensions in one database are a warning sign. Identical dimensions alone do not prove model compatibility.
@@ -1662,6 +1822,7 @@ Different embedding dimensions in one database are a warning sign. Identical dim
 Keep the source corpus and indexes backed up before any overwrite, repair, import, or graph migration. When transferring a SQLite database between devices, stop writes and use a consistent SQLite backup/snapshot rather than copying only the live `.db` file while WAL writes are pending.
 
 ## To-do list
+
 - [x] JSONL for Q/LoRA (Quantization Low-rank adaptation) or Q/DoRA (Quantization/Weight-Decomposed Low-Rank Adaptation) fine-tuning.
 - [x] Use better generator model Llama3.2:8b, Qwen3.5:9b, Qwen 2.5:7b, Llama 3.1:8b, or Mistral 7b.
 - [x] Add Vulkan and other accelerator support.

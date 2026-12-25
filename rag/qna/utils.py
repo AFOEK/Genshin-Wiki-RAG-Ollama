@@ -1060,6 +1060,7 @@ def load_cfg(path: str = "rag/config.yaml", *, backend: str | None = None, finet
     cfg = load_config(profile=profile, config_path=path)
     if backend == "finetune":
         mode = (finetune_mode or cfg.get("peft", {}).get("mode", "lora"))
+        from fine_tune.train_embed import configure_finetune_embedding
         cfg = configure_finetune_embedding(cfg, mode)
 
     return activate_hq_workspace(cfg)

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from turbovec import IdMapIndex
 import json
 import logging
 import sqlite3

@@ -1,8 +1,8 @@
 name: rag
 
 channels:
-  - default
   - conda-forge
+  - nodefaults
 
 dependencies:
   - python=3.12

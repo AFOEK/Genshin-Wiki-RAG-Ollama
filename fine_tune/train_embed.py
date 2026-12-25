@@ -202,6 +202,8 @@ def export_embedding_adapter(model, cfg, mode, validation_loss):
 def train_embedding(cfg, mode):
     mode = normalize_mode(mode)
     ecfg = cfg["peft"]["embedding"]
+    if not ecfg.get("train_enabled", True):
+        raise RuntimeError("Embedding training is disabled for this profile")
     acfg = embedding_adapter_config(cfg, mode)
     tcfg = cfg["peft"]["training"] | ecfg.get("training", {})
 
