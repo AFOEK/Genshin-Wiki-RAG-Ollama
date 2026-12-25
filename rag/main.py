@@ -4,6 +4,7 @@ import queue
 import threading
 import argparse
 import sys
+import traceback
 
 from dotenv import load_dotenv
 from copy import deepcopy
@@ -299,7 +300,7 @@ def main():
                     continue
 
                 log.info("[CRAWLER] source=%s kind=%s workers=%d rate_limit_s=%s", name, kind, 1 if kind=="github" else crawl_workers, s.get("rate_limit_s","n/a"))
-                t = threading.Thread(target=producer, args=(name, docs_iter, q, source_filters))
+                t = threading.Thread(target=producer, args=(name, docs_iter, q, source_filters), name=f"[THREAD_SOURCE: {name}]")
                 producers.append(t)
 
             t_ingest = threading.Thread(target=ingest_consumer, args=(len(producers), q, str(db_path), embed_fn, cfg, filters, tier_map, weight_map, embed_workers, embed_queue_size))
@@ -307,10 +308,24 @@ def main():
             for t in producers:
                 t.start()
 
+            JOIN_TIMEOUT_S = 900
+            stuck = []
             for t in producers:
-                t.join()
-            q.join()
-            t_ingest.join()
+                t.join(timeout=JOIN_TIMEOUT_S)
+                if t.is_alive():
+                    stuck.append(t)
+                    log.error("[CRAWLER] STUCK source=%s after %ds — thread still alive", t.name, JOIN_TIMEOUT_S)
+                    try:
+                        frames = sys._current_frames()
+                        log.error("[CRAWLER] Stack for %s:\n%s", t.name, "".join(traceback.format_stack(frames[t.ident])))
+                    except Exception:
+                        log.exception("[CRAWLER] Couldn't dump stack for %s", t.name)
+            
+            if stuck:
+                log.error("[CRAWLER] %d stuck producer(s): %s — aborting crawl", len(stuck), [t.name for t in stuck])
+            else:
+                q.join()
+                t_ingest.join()
 
         if do_db_repair:
             conn = connect(str(db_path))

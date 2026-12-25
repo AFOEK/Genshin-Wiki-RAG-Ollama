@@ -12,11 +12,12 @@ set -Eeuo pipefail
 # -----------------------------
 REPO_URL="https://github.com/AFOEK/Genshin-Wiki-RAG-Ollama"
 WORK_ROOT="$HOME/Documents"
-REPO_PATH="$WORK_ROOT/Genshin-Wiki-RAG-Ollama"
-FAISS_CURRENT_DIR="/mnt/ssd/genshin_rag/data/faiss/current"
+REPO_PATH="${REPO_PATH:-$WORK_ROOT/Genshin-Wiki-RAG-Ollama}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "$SCRIPT_DIR/rag/main.py" ]]; then REPO_PATH="$SCRIPT_DIR"; fi
 
 APP_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/ragstack"
-DOWNLOAD_ROOT="${TMPDIR:-/tmp}/rag-stack-downloads"
+DOWNLOAD_ROOT="${TMPDIR:-/tmp}/rag-stack-downloads-$UID"
 BIN_DIR="$HOME/.local/bin"
 
 VSCODE_DIR="$APP_ROOT/vscode"
@@ -24,22 +25,33 @@ CONDA_DEFAULT_DIR="$HOME/miniforge3"
 CONDA_CUSTOM_DIR="$APP_ROOT/miniforge3"
 OLLAMA_DIR="$APP_ROOT/ollama"
 
+# Reserved for the existing optional training steps.
+# shellcheck disable=SC2034
 RUN_SPLADE_MIGRATION=true
+# shellcheck disable=SC2034
 RUN_DATASET_CREATION=true
+# shellcheck disable=SC2034
 DATASET_LIMIT=8500
+# shellcheck disable=SC2034
 DATASET_SEED=40151652
 
-MODELS=(
-  "qwen3.5:9b"
-  "deepseek-r1:14b"
-  "snowflake-arctic-embed2:568m"
-  "gemma3:12b"
-  "qwen3:8b"
-  "llama3.2:3b"
-  "all-minilm:latest"
-  "qwen3.6:27b"
-  "gemma4:12b"
-)
+if [[ -z ${RAG_PROFILE:-} ]]; then
+  if [[ -n ${SLURM_JOB_ID:-} ]]; then
+    RAG_PROFILE=hpc
+  elif [[ -r /proc/device-tree/model ]] && grep -aq 'Raspberry Pi 5' /proc/device-tree/model; then
+    RAG_PROFILE=rpi5
+  else
+    RAG_PROFILE=default
+  fi
+fi
+# Only the embedding model and the answer model used by the existing Q&A test.
+case "$RAG_PROFILE" in
+  rpi5)    ENV_PROFILE=rpi;     MODELS=("${RAG_OLLAMA_EMBEDDING_MODEL:-all-minilm:latest}" "llama3.2:3b") ;;
+  default) ENV_PROFILE=default; MODELS=("${RAG_OLLAMA_EMBEDDING_MODEL:-snowflake-arctic-embed2:568m}" "llama3.2:3b") ;;
+  hpc)     ENV_PROFILE=hpc;     MODELS=() ;; # Existing HQ-PEFT export
+  *) echo "Unknown RAG_PROFILE: $RAG_PROFILE" >&2; exit 1 ;;
+esac
+printf 'Profile: %s, Ollama models: %s\n' "$RAG_PROFILE" "${MODELS[*]:-none}"
 
 mkdir -p "$WORK_ROOT" "$APP_ROOT" "$DOWNLOAD_ROOT" "$BIN_DIR"
 
@@ -150,27 +162,14 @@ fi
 refresh_path
 
 # -----------------------------
-# Create RAG data / FAISS directory
-# -----------------------------
-write_step "Creating RAG data directory"
-
-if mkdir -p "$FAISS_CURRENT_DIR"; then
-  write_test_file="$FAISS_CURRENT_DIR/.write_test"
-  if printf 'ok\n' > "$write_test_file" && rm -f "$write_test_file"; then
-    printf 'Created and verified writable directory: %s\n' "$FAISS_CURRENT_DIR"
-  else
-    die "Directory exists but is not writable: $FAISS_CURRENT_DIR"
-  fi
-else
-  die "Failed to create: $FAISS_CURRENT_DIR. If /mnt/ssd is a protected mount, ask IT/admin to create it or mount it writable."
-fi
-
-# -----------------------------
+# Python resolves storage and creates the FAISS index directory when needed.
 # VS Code user-local install
 # -----------------------------
 write_step "Installing VS Code user-local if needed"
 
-if have_cmd code; then
+if [[ $RAG_PROFILE == hpc ]]; then
+  printf "Skipping VS Code on HPC.\n"
+elif have_cmd code; then
   CODE_EXE="$(command -v code)"
   printf 'VS Code already found: %s\n' "$CODE_EXE"
 elif [[ -x "$VSCODE_DIR/bin/code" ]]; then
@@ -212,7 +211,7 @@ fi
 write_step "Installing or detecting Miniforge Conda"
 
 if have_cmd conda; then
-  CONDA_EXE="$(command -v conda)"
+  CONDA_EXE="${CONDA_EXE:-$(type -P conda)}"
   # Prefer the physical conda root if available.
   CONDA_DIR="$(conda info --base 2>/dev/null || dirname "$(dirname "$CONDA_EXE")")"
   printf 'Conda already found: %s\n' "$CONDA_EXE"
@@ -274,7 +273,9 @@ fi
 # -----------------------------
 write_step "Installing Ollama user-local if needed"
 
-if have_cmd ollama; then
+if (( ${#MODELS[@]} == 0 )); then
+  printf "Skipping Ollama on HPC.\n"
+elif have_cmd ollama; then
   OLLAMA_EXE="$(command -v ollama)"
   printf 'Ollama already found: %s\n' "$OLLAMA_EXE"
 elif [[ -x "$OLLAMA_DIR/bin/ollama" ]]; then
@@ -284,13 +285,13 @@ elif [[ -x "$OLLAMA_DIR/bin/ollama" ]]; then
   printf 'Ollama already found: %s\n' "$OLLAMA_EXE"
 else
   ollama_arch="$(resolve_arch)"
-  ollama_archive="$DOWNLOAD_ROOT/ollama-linux-$ollama_arch.tgz"
-  ollama_url="https://github.com/ollama/ollama/releases/latest/download/ollama-linux-$ollama_arch.tgz"
+  ollama_archive="$DOWNLOAD_ROOT/ollama-linux-$ollama_arch.tar.zst"
+  ollama_url="https://ollama.com/download/ollama-linux-$ollama_arch.tar.zst"
 
-  rm -rf "$OLLAMA_DIR"
+  have_cmd zstd || die "Install zstd to unpack the Ollama archive."
   mkdir -p "$OLLAMA_DIR"
   download_file "$ollama_url" "$ollama_archive"
-  tar -xzf "$ollama_archive" -C "$OLLAMA_DIR"
+  tar --zstd -xf "$ollama_archive" -C "$OLLAMA_DIR"
 
   OLLAMA_EXE="$OLLAMA_DIR/bin/ollama"
   [[ -x "$OLLAMA_EXE" ]] || die "Ollama installation finished, but ollama was not found at: $OLLAMA_EXE"
@@ -304,7 +305,9 @@ fi
 # -----------------------------
 write_step "Cloning or updating RAG repo"
 
-if [[ -d "$REPO_PATH/.git" ]]; then
+if [[ -f "$REPO_PATH/rag/main.py" && ! -d "$REPO_PATH/.git" ]]; then
+  printf "Using existing project directory.\n"
+elif [[ -d "$REPO_PATH/.git" ]]; then
   printf 'Repo already exists. Pulling latest changes...\n'
   if ! git -C "$REPO_PATH" pull; then
     warn "git pull failed. Continuing with existing local repo."
@@ -320,21 +323,22 @@ fi
 # -----------------------------
 write_step "Creating or updating Conda environment"
 
-ENV_FILE=""
-if [[ -f "$REPO_PATH/environment.yml" ]]; then
-  ENV_FILE="$REPO_PATH/environment.yml"
-elif [[ -f "$REPO_PATH/environment.yaml" ]]; then
-  ENV_FILE="$REPO_PATH/environment.yaml"
-else
-  die "No environment.yml or environment.yaml found in: $REPO_PATH"
+rpi_env=""
+ENV_FILE="$REPO_PATH/environments/$ENV_PROFILE.yml"
+[[ -f "$ENV_FILE" ]] || die "Missing environment file: $ENV_FILE"
+# Accept the original rpi.yml without changing the checked-in file.
+if [[ $RAG_PROFILE == rpi5 ]] && grep -qx '  - default' "$ENV_FILE"; then
+  rpi_env=$(mktemp "$DOWNLOAD_ROOT/rpi.XXXXXXXX.yml")
+  sed 's/^  - default$/  - nodefaults/' "$ENV_FILE" > "$rpi_env"
+  ENV_FILE="$rpi_env"
 fi
 
 ENV_NAME="$(grep -E '^[[:space:]]*name[[:space:]]*:' "$ENV_FILE" | head -n 1 | sed -E 's/^[[:space:]]*name[[:space:]]*:[[:space:]]*//; s/[[:space:]]+#.*$//; s/^['\''\"]//; s/['\''\"]$//')"
 
 if [[ -n "$ENV_NAME" ]]; then
-  if "$CONDA_EXE" env list | awk '{print $1}' | grep -Fxq "$ENV_NAME"; then
+  if "$CONDA_EXE" env list | awk -v name="$ENV_NAME" '$1 == name {found=1} END {exit !found}'; then
     printf "Conda env '%s' already exists. Updating...\n" "$ENV_NAME"
-    "$CONDA_EXE" env update -n "$ENV_NAME" -f "$ENV_FILE" --prune
+    "$CONDA_EXE" env update -n "$ENV_NAME" -f "$ENV_FILE"
   else
     printf "Creating Conda env '%s'...\n" "$ENV_NAME"
     "$CONDA_EXE" env create -f "$ENV_FILE"
@@ -347,6 +351,7 @@ fi
 # -----------------------------
 # Initialize Conda for Bash
 # -----------------------------
+if [[ -n ${rpi_env:-} && "$ENV_FILE" == "$rpi_env" ]]; then rm -f -- "$rpi_env"; fi
 write_step "Initializing Conda for Bash"
 
 if "$CONDA_EXE" init bash; then
@@ -367,6 +372,7 @@ fi
 # -----------------------------
 # Start Ollama server
 # -----------------------------
+if (( ${#MODELS[@]} )); then
 write_step "Starting Ollama server"
 
 test_ollama_server() {
@@ -436,6 +442,7 @@ for model in "${MODELS[@]}"; do
     warn "Failed to pull model '$model'. Check whether this tag exists in Ollama."
   fi
 done
+fi
 
 # -----------------------------
 # Final check
@@ -445,7 +452,7 @@ write_step "Final versions"
 if have_cmd code; then code --version || warn "VS Code version check failed."; else warn "VS Code 'code' command may need a new shell."; fi
 git --version || warn "Git version check failed."
 "$CONDA_EXE" --version || warn "Conda version check failed."
-"$OLLAMA_EXE" --version || warn "Ollama version check failed."
+if (( ${#MODELS[@]} )); then "$OLLAMA_EXE" --version || warn "Ollama version check failed."; fi
 
 printf '\nSetup complete.\n'
 printf 'Repo path: %s\n' "$REPO_PATH"
@@ -457,7 +464,7 @@ else
   printf '  conda env list\n'
   printf '  conda activate <your-env-name>\n'
 fi
-printf '  ollama list\n'
+if (( ${#MODELS[@]} )); then printf '  ollama list\n'; fi
 printf '\nNote: To keep the Conda env active after the script finishes, run it with:\n'
 printf '  source ./setup.sh\n'
 printf 'or:\n'

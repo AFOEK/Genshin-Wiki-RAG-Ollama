@@ -6,6 +6,41 @@ cd "$SCRIPT_DIR"
 
 MODE="${1:-run}"
 
+# Keep the scheduled command and its PID lock, storage, backups and uploads intact.
+# "local" runs the Python pipeline only. "embed" reuses existing SQLite chunks.
+if [[ "$MODE" == run && "${CRON_MODE:-0}" != 1 && ( -n "${SLURM_JOB_ID:-}" || "${RAG_PROFILE:-}" == hpc ) ]]; then
+    MODE=local
+fi
+if [[ "$MODE" == local || "$MODE" == embed ]]; then
+    # Share the existing cron PID file so a manual build and cron cannot normally overlap.
+    LOCK="/tmp/genshin_rag_pipeline.lock"
+    if ! (set -C; echo "$$" > "$LOCK") 2>/dev/null; then
+        echo "Check the existing pipeline lock before starting a manual run: $LOCK" >&2
+        exit 1
+    fi
+    trap 'rm -f "$LOCK"' EXIT
+    if [[ -z ${RAG_PROFILE:-} ]]; then
+      if [[ -n ${SLURM_JOB_ID:-} ]]; then
+        RAG_PROFILE=hpc
+      elif [[ -r /proc/device-tree/model ]] && grep -aq 'Raspberry Pi 5' /proc/device-tree/model; then
+        RAG_PROFILE=rpi5
+      else
+        RAG_PROFILE=default
+      fi
+    fi
+    if [[ -f "$SCRIPT_DIR/.venv/bin/activate" ]]; then
+        source "$SCRIPT_DIR/.venv/bin/activate"
+    fi
+    if [[ "$MODE" == embed ]]; then
+        python3 rag/main.py --PROFILE="$RAG_PROFILE" --EMBED_ONLY=True
+    elif [[ "$RAG_PROFILE" == hpc ]]; then
+        python3 rag/main.py --PROFILE=hpc --DB_CRAWL=False --DB_REPAIR=False --DB_AUDIT=False --FAISS_AUDIT=True
+    else
+        python3 rag/main.py --PROFILE="$RAG_PROFILE" --FAISS_MIGRATE=True --FAISS_OVERWRITE=True --FAISS_AUDIT=True
+    fi
+    exit 0
+fi
+
 NUKE_CONFIRM="${NUKE_CONFIRM:-0}"
 
 PRIMARY_ROOT="${PRIMARY_ROOT:-/mnt/ssd/genshin_rag}"

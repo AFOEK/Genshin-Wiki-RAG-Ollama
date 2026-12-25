@@ -14,6 +14,7 @@ rag/data/*
 *.sqlite3
 kaggle_results/
 $HOME/*
+.directory
 
 # SearXNG local installation
 external/searxng/runtime/
