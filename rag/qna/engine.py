@@ -187,24 +187,25 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
     def get_faiss_ret():
         signature = (path_signature(faiss_dir, ("meta.json", "current/meta.json", "index.faiss", "current/index.faiss")), expected_faiss_model, faiss_mismatch_policy,)
         resource_name = ("faiss", str(Path(faiss_dir).resolve()))
+        def _build_faiss():
+            r = RESOURCES.get(
+                resource_name,
+                signature,
+                lambda: FaissRetriever(
+                    faiss_dir,
+                    expected_model=expected_faiss_model,
+                    mismatch_policy=faiss_mismatch_policy,
+                ))
+            
+            fcfg = cfg.get("faiss", {}) or {}
+            if hasattr(r.index, "hnsw"):
+                r.index.hnsw.efSearch = int(fcfg.get("hnsw_ef_search", 256))
 
-        retriever = RESOURCES.get(
-            resource_name,
-            signature,
-            lambda: FaissRetriever(
-                faiss_dir,
-                expected_model=expected_faiss_model,
-                mismatch_policy=faiss_mismatch_policy,
-            ))
-        
-        fcfg = cfg.get("faiss", {}) or {}
-        if hasattr(retriever.index, "hnsw"):
-            retriever.index.hnsw.efSearch = int(fcfg.get("hnsw_ef_search", 256))
+            if hasattr(r.index, "nprobe"):
+                r.index.nprobe = min(r.index.nlist, max(1, int(fcfg.get("nprobe", 64))))
+            return r
 
-        if hasattr(retriever.index, "nprobe"):
-            retriever.index.nprobe = min(retriever.index.nlist, max(1, int(fcfg.get("nprobe", 64))))
-
-        return retriever
+        return RESOURCES.get(resource_name, signature, _build_faiss)
 
     def get_lambdamart_ranker():
         lcfg=cfg.get("lambdamart",{}) or {}

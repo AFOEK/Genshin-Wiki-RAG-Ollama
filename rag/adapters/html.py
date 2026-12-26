@@ -323,6 +323,8 @@ def crawl_site(base_url: str, seeds: list[str], deny_url, allow_url=None, rate_l
     thread_local=threading.local()
     browser_mode=threading.Event()
     browser_switch_lock=threading.Lock()
+    clearance_coordinator_lock = threading.Lock()
+    clearance_complete = threading.Event()
     submitted=0
 
     def get_session() -> requests.Session:
@@ -369,18 +371,26 @@ def crawl_site(base_url: str, seeds: list[str], deny_url, allow_url=None, rate_l
                 if browser_fallback is None:
                     return None, (f"Cloudflare challenge HTTP {response.status_code}; browser fallback unavailable")
 
-                with browser_switch_lock:
-                    if not browser_mode.is_set():
-                        cleared=browser_fallback.wait_for_manual_clearance(requested_url)
-                        if not cleared:
-                            return None,"Cloudflare challenge was not cleared"
+                if not browser_mode.is_set() and not clearance_complete.is_set():
+                    am_coordinator = False
+                    with clearance_coordinator_lock:
+                        if not browser_mode.is_set() and not clearance_complete.is_set():
+                            am_coordinator = True
 
+                    if am_coordinator:
+                        cleared = browser_fallback.wait_for_manual_clearance(requested_url)
+                        if not cleared:
+                            return None, "Cloudflare challenge was not cleared"
                         browser_mode.set()
-                        log.warning("[HTML] source switched to browser mode base=%s", base_url,)
+                        clearance_complete.set()
+                        log.warning("[HTML] source switched to browser mode base=%s", base_url)
+                    else:
+                        if not clearance_complete.wait(timeout=300):
+                            return None, "Cloudflare challenge clearance timed out"
 
                 try:
-                    response=browser_fallback.get_response(requested_url)
-                    return response,None
+                    response = browser_fallback.get_response(requested_url)
+                    return response, None
                 except Exception as exc:
                     return None, (f"BrowserFallback: {type(exc).__name__}: {exc}")
 

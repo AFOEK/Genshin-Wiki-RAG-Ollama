@@ -39,7 +39,7 @@ def graph_extractor_signature(cfg: dict, engine: GraphExtractor) -> str:
     files = (
         "extractor.py",
         "ontology.py",
-        "nlp_pipeline.py",
+        "nlp.py",
         "entity_catalog.py",
         "relation_rules.py",
         "validator.py",
@@ -131,7 +131,7 @@ def prepare_graph_extraction(extraction: dict) -> tuple[list[dict], list[dict]]:
         if source_key==target_key:
             continue
 
-        relation_type = str(relationship.get("type") or "").strip().upper().replace(" ", "_")
+        relation_type = str(relationship.get("relation") or relationship.get("type") or "").strip().upper().replace(" ", "_")
 
         if relation_type not in ALLOWED_RELATION_TYPE_SET:
             continue

@@ -334,6 +334,9 @@ RELATION_GROUP_TYPES = {
         "HAS_TALENT","HAS_CONSTELLATION","USES_WEAPON_TYPE",
         "USES","USED_BY","CARRIES","CARRIED_BY",
         "OWNS","OWNED_BY","WIELDS","WIELDED_BY",
+        "HAS_SIGNATURE_WEAPON","SIGNATURE_WEAPON_OF",
+        "HAS_SPECIALTY","SPECIALTY_OF",
+        "RECOMMENDED_FOR","RECOMMENDS",
     },
     "identity": {
         "IDENTITY_OF","KNOWN_AS","HAS_TITLE",
@@ -626,6 +629,16 @@ ALLOWED_RELATION_TYPES = {
     "FORM_OF",
     "INCARNATION_OF",
     "CREATION_OF",
+
+    # -------------------------------------------------------------------------
+    # Weapons, food, and recommendations
+    # -------------------------------------------------------------------------
+    "HAS_SIGNATURE_WEAPON",
+    "SIGNATURE_WEAPON_OF",
+    "HAS_SPECIALTY",
+    "SPECIALTY_OF",
+    "RECOMMENDED_FOR",
+    "RECOMMENDS",
 }
 
 ALLOWED_ENTITY_TYPE_SET = set(ALLOWED_ENTITY_TYPES)

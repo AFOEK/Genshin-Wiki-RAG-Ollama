@@ -78,7 +78,7 @@ neo4j:
   extraction_method: hybrid_nlp
   min_relation_confidence: 0.90
   nlp:
-    model: en_core_web_sm
+    model: en_core_web_trf
     batch_size: 128
     device: auto
     workers: 1
@@ -88,6 +88,8 @@ neo4j:
     seed_path: entities.yaml
     path: entities.generated.yaml
     audit_path: entities.audit.jsonl
+    fandom_categories:
+      enable: true
 
   prefilter:
     enabled: false

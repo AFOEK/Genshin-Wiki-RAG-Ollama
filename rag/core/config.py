@@ -9,6 +9,7 @@ from pathlib import Path
 
 RAG_ROOT = Path(__file__).resolve().parents[1]
 VALID_PROFILES = {"hpc", "rpi5", "default"}
+_INTEROP_SET = False
 
 def deep_merge(base: dict, override: dict) -> dict:
     result = deepcopy(base)
@@ -141,12 +142,18 @@ def resolve_thread_count(value, *, limit=None) -> int:
     return min(requested, available)
 
 def configure_runtime(cfg: dict) -> None:
+    global _INTEROP_SET
     log = logging.getLogger(__name__)
     runtime = cfg.get("runtime", {}) or {}
     cpu_threads = resolve_thread_count(runtime.get("cpu_threads", "auto"))
     torch_threads = resolve_thread_count(runtime.get("torch_threads", "auto"), limit=cpu_threads,)
     faiss_threads = resolve_thread_count(cfg.get("faiss", {}).get("threads", "auto"), limit=cpu_threads,)
     torch.set_num_threads(torch_threads)
-    torch.set_num_interop_threads(resolve_thread_count(runtime.get("torch_interop_threads", 1), limit=cpu_threads,))
+    if not _INTEROP_SET:
+        try:
+            torch.set_num_interop_threads(resolve_thread_count(runtime.get("torch_interop_threads", 1), limit=cpu_threads,))
+            _INTEROP_SET = True
+        except RuntimeError:
+            log.warning("[RUNTIME] torch interop threads already set; ignoring")
     faiss.omp_set_num_threads(faiss_threads)
     log.info("[RUNTIME] CPU=%d PyTorch=%d FAISS=%d", cpu_threads, torch_threads, faiss_threads,)

@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 splade_retriever_cache = {}
 splade_model_locks = {}
 splade_model_locks_guard = threading.Lock()
+_splade_retriever_cache_guard = threading.Lock()
 
 class FaissRetriever:
     def __init__(self, faiss_dir: Path, *, expected_model: str | None = None, mismatch_policy: str = "error"):
@@ -156,7 +157,7 @@ class TurboVecRetriever:
                     raise RuntimeError(f"Unknown TurboVec mismatch policy: {policy}")
 
         self.index = IdMapIndex.load(str(self.index_path))
-
+        self._search_lock = threading.Lock()
         log.info("[TURBOVEC] loaded index dims=%d model=%s count=%d path=%s", self.dims, self.model, self.count, self.index_path)
 
     def search(self, query_vec: np.ndarray, k: int) -> list[tuple[int, float]]:
@@ -164,7 +165,6 @@ class TurboVecRetriever:
             return []
 
         q = np.asarray(query_vec, dtype=np.float32)
-
         if q.ndim == 1:
             q = q.reshape(1, -1)
 
@@ -177,15 +177,14 @@ class TurboVecRetriever:
         norm = np.linalg.norm(q, axis=1, keepdims=True)
         q = np.ascontiguousarray(q / np.maximum(norm, 1.0e-12), dtype=np.float32)
         k = min(int(k), self.count)
-
-        try:
-            scores, ids = self.index.search(q, k=k)
-        except (TypeError, ValueError):
-            scores, ids = self.index.search(q[0], k=k)
+        with self._search_lock:
+            try:
+                scores, ids = self.index.search(q, k=k)
+            except (TypeError, ValueError):
+                scores, ids = self.index.search(q[0], k=k)
 
         scores = np.asarray(scores)
         ids = np.asarray(ids)
-
         if scores.ndim == 2:
             scores = scores[0]
 
@@ -197,13 +196,13 @@ class TurboVecRetriever:
 class SpladeRetriever:
     def __new__(cls, index_dir: Path, *, model_name: str, device: str, max_length: int, max_active_dims: int | None, cache_folder: str | None = None, precision: str = "fp32"):
         key = (str(index_dir.resolve()), model_name, device, max_length, max_active_dims, cache_folder)
-
-        if key not in splade_retriever_cache:
-            instance = super().__new__(cls)
-            instance._initialized = False
-            splade_retriever_cache[key] = instance
-
-        return splade_retriever_cache[key]
+        with _splade_retriever_cache_guard:
+            instance = splade_retriever_cache.get(key)
+            if instance is None:
+                instance = super().__new__(cls)
+                instance._initialized = False
+                splade_retriever_cache[key] = instance
+            return instance
 
     def __init__(self, index_dir: Path, *, model_name: str, device: str, max_length: int, max_active_dims: int | None, cache_folder: str | None = None, precision: str = "fp32"):
         if self._initialized:

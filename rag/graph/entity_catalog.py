@@ -6,7 +6,8 @@ from .ontology import ALLOWED_ENTITY_TYPE_SET, ALLOWED_RELATION_TYPE_SET
 
 def catalog_path(cfg: dict) -> Path:
     graph_dir = Path(__file__).resolve().parent
-    value = cfg.get("neo4j", {}).get("path", "entities.yaml")
+    ecfg = cfg.get("neo4j", {}).get("entity_catalog", {}) or {}
+    value = ecfg.get("path", "entities.generated.yaml")
     return (graph_dir / value).resolve()
 
 def install_catalog(nlp, path: Path) -> dict:

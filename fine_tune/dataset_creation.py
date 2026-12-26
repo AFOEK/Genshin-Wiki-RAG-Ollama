@@ -880,10 +880,10 @@ def run_bounded_workers(rows: list[dict], *, workers: int, max_inflight: int, cf
                 pending[future] = task_index
                 next_submit += 1
 
-            completed, _ = wait(
-                pending,
-                return_when=FIRST_COMPLETED,
-            )
+            completed, _ = wait(pending, timeout=60.0, return_when=FIRST_COMPLETED,)
+            if not completed:
+                log.warning("[DATASET] no worker completed in 60s; pending=%d " "(a worker may be stuck on an Ollama HTTP call)", len(pending),)
+                completed = [f for f in pending if f.done()]
 
             for future in completed:
                 task_index = pending.pop(future)

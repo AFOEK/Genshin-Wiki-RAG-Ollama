@@ -141,6 +141,7 @@ def embed_worker(embed_fn: Callable, embed_q: queue.Queue, res_q: queue.Queue, c
             return
 
         jobs = [first_job]
+        stop_after_batch = False
         deadline = time.monotonic() + batch_wait_s
         while len(jobs) < batch_size:
             remaining = deadline - time.monotonic()
@@ -154,22 +155,22 @@ def embed_worker(embed_fn: Callable, embed_q: queue.Queue, res_q: queue.Queue, c
 
             if next is STOP:
                 embed_q.task_done()
-                embed_q.put(STOP)
+                stop_after_batch = True
                 break
 
             jobs.append(next)
 
         try:
             prepared_jobs: list[tuple[EmbedJob, str]] = []
-
+            emitted: set[int] = set()
             for job in jobs:
                 assert isinstance(job, EmbedJob)
                 txt = job.text or ""
                 safe_txt = txt[:max_chars] if len(txt) > max_chars else txt
                 safe_txt = defang_tables(safe_txt)
-
                 if not safe_txt:
                     res_q.put(EmbedResult(chunk_id=job.chunk_id, dims=None, vec=None))
+                    emitted.add(job.chunk_id)
                     continue
 
                 prepared_jobs.append((job, safe_txt))
@@ -178,23 +179,34 @@ def embed_worker(embed_fn: Callable, embed_q: queue.Queue, res_q: queue.Queue, c
                 continue
 
             started = time.perf_counter()
-            results = embed_batch_resilient(embed_fn, prepared_jobs, min_chars, worker_id)
-            elapsed = time.perf_counter() - started
-            success = 0
-            failed = 0
-            for result in results:
-                res_q.put(result)
-                if result.vec is not None and result.dims is not None:
-                    success += 1
-                else:
-                    failed += 1
+            try:
+                results = embed_batch_resilient(embed_fn, prepared_jobs, min_chars, worker_id)
+                if len(results) != len(prepared_jobs):
+                    log.warning("[EMBED-%d] batch result count mismatch: got=%d expected=%d", worker_id, len(results), len(prepared_jobs),)
+                    for i in range(len(results), len(prepared_jobs)):
+                        results.append(EmbedResult(chunk_id=prepared_jobs[i][0].chunk_id, dims=None, vec=None,))
+                for result in results:
+                    res_q.put(result)
+                    emitted.add(result.chunk_id)
+            except Exception as exc:
+                log.exception("[EMBED-%d] unexpected fatal error in batch", worker_id)
+                for job, _ in prepared_jobs:
+                    if job.chunk_id not in emitted:
+                        res_q.put(EmbedResult(chunk_id=job.chunk_id, dims=None, vec=None))
+                        emitted.add(job.chunk_id)
+                raise
 
+            elapsed = time.perf_counter() - started
+            success = sum(1 for r in results if r.vec is not None and r.dims is not None)
+            failed = len(results) - success
             rate = len(prepared_jobs) / elapsed if elapsed > 0 else 0.0
             log.info("[EMBED-%d] batch=%d ok=%d failed=%d elapsed=%.3fs rate=%.1f chunks/s q=%d", worker_id, len(prepared_jobs), success, failed, elapsed, rate, embed_q.qsize())
 
         finally:
             for _ in jobs:
                 embed_q.task_done()
+            if stop_after_batch:
+                return
 
 def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_fn: Callable[[str], tuple[bytes, int]], cfg: dict, filters, tier_map: dict, weight_map: dict, embed_workers: int = 2, embed_queue_size: int = 200):
     log.info("[INGEST] start db_path=%s producers=%d embed_workers=%d",db_path, num_producers, embed_workers)
@@ -254,11 +266,12 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
     
     try:
         while finished < num_producers:
+            drain_results(256)
             try:
-                src, url, title, text, last_modified, etag = doc_q.get(timeout=15)
+                src, url, title, text, last_modified, etag = doc_q.get(timeout=1.0)
             except queue.Empty:
                 log.info("[INGEST] idle finished=%d/%d doc_q=%d pending=%d embed_q=%d res_q=%d", finished, num_producers, doc_q.qsize(), pending_embeds, embed_q.qsize(), embed_res_q.qsize())
-                drain_results(600)
+                drain_results(2048)
                 continue
             try:
                 if url is STOP:

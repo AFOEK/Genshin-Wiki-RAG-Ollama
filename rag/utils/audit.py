@@ -431,9 +431,10 @@ def audit_faiss_against_sqlite(cfg: dict, *, index_dir: str | None = None, sampl
         if sqlite_ids != faiss_ids:
             failures.append("id_order_or_content_mismatch_between_sqlite_and_faiss")
 
+    is_exact = isinstance(index, (faiss.IndexFlat, faiss.IndexFlatIP, faiss.IndexFlatL2))
     if d != index.d:
         failures.append(f"dims_mismatch: meta={d} index={index.d}")
-    elif sample_self_test > 0 and index.ntotal > 0 and d > 0:
+    elif sample_self_test > 0 and index.ntotal > 0 and d > 0 and is_exact:
         n = int(index.ntotal)
         take = min(sample_self_test, n)
         step = max(1, n // take)

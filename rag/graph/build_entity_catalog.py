@@ -2,10 +2,14 @@ import sqlite3
 import logging
 import json
 import re
+import time
 import yaml
+import hashlib
+import requests
 
 from collections import defaultdict, Counter
 from pathlib import Path
+from datetime import datetime, timezone
 
 from .utils_graph import entity_key
 from .ontology import ALLOWED_ENTITY_TYPE_SET
@@ -14,6 +18,33 @@ from .entity_catalog import catalog_path
 log = logging.getLogger(__name__)
 
 GRAPH_ROOT = Path(__file__).resolve().parent
+_CACHE_DIR = Path(__file__).resolve().parent / ".cache"
+
+FANDOM_CATEGORY_TO_TYPE: list[tuple[str, str]] = [
+    ("Playable Characters", "playable_character"),
+    ("Artifact Sets", "artifact_set"),
+    ("Weapon Types", "weapon_type"),
+    ("World Quests", "world_quest"),
+    ("Archon Quests", "archon_quest"),
+    ("Story Quests", "story_quest"),
+    ("Weapons", "weapon"),
+    ("Artifacts", "artifact"),
+    ("Bosses", "boss"),
+    ("Enemies", "enemy"),
+    ("Domains", "domain"),
+    ("Locations", "location"),
+    ("Regions", "region"),
+    ("Organizations", "organization"),
+    ("Elements", "element"),
+    ("Food", "food"),
+    ("Materials", "material"),
+    ("Events", "event"),
+    ("Achievements", "achievement"),
+    ("Books", "book"),
+    ("Quests", "quest"),
+    ("NPCs", "npc"),
+    ("Characters", "character"),
+]
 
 ENTITY_TYPE_PATTERNS = {
     "playable_character":
@@ -101,6 +132,107 @@ ENTITY_TYPE_PATTERNS = {
         r"book",
 }
 
+def _fandom_category_members(api_url: str, category: str, *, session: requests.Session, timeout: float = 30.0, max_pages: int = 20) -> list[str]:
+    titles: list[str] = []
+    params = {
+        "action": "query",
+        "list": "categorymembers",
+        "cmtitle": f"Category:{category}",
+        "cmlimit": "500",
+        "cmtype": "page",
+        "format": "json",
+    }
+    cont: dict[str, str] = {}
+    for _ in range(max_pages):
+        response = session.get(api_url, params={**params, **cont}, timeout=timeout)
+        response.raise_for_status()
+        data = response.json()
+        members = data.get("query", {}).get("categorymembers", [])
+        for row in members:
+            title = str(row.get("title") or "").strip()
+            if title:
+                titles.append(title)
+        cont = data.get("continue") or {}
+        if not cont:
+            break
+    return titles
+
+def _cache_path(api_url: str) -> Path:
+    key = hashlib.sha256(api_url.encode("utf-8")).hexdigest()[:16]
+    return _CACHE_DIR / f"fandom_categories_{key}.json"
+
+
+def _load_cache(api_url: str, ttl_hours: float) -> dict[str, list[str]] | None:
+    path = _cache_path(api_url)
+    if not path.is_file():
+        log.info("[CATALOG] No category cache at %s", path)
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        log.warning("[CATALOG] Category cache unreadable (%s); ignoring", exc)
+        return None
+
+    fetched_at = payload.get("fetched_at")
+    if not fetched_at:
+        return None
+
+    try:
+        fetched_dt = datetime.fromisoformat(fetched_at)
+    except ValueError:
+        return None
+
+    age_hours = (datetime.now(timezone.utc) - fetched_dt).total_seconds() / 3600.0
+    if age_hours > ttl_hours:
+        log.info("[CATALOG] Category cache at %s is %.1fh old (ttl=%.1fh); refetching", path, age_hours, ttl_hours,)
+        return None
+
+    log.info("[CATALOG] Category cache HIT: %s (%.1fh old, ttl=%.1fh)", path, age_hours, ttl_hours,)
+    return payload.get("results", {})
+
+
+def _save_cache(api_url: str, results: dict[str, list[str]]) -> None:
+    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    path = _cache_path(api_url)
+    payload = {
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "api_url": api_url,
+        "category_count": len(FANDOM_CATEGORY_TO_TYPE),
+        "results": results,
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    log.info("[CATALOG] Category cache saved: %s (%d bytes)", path, tmp.stat().st_size if tmp.exists() else 0,)
+
+def discover_from_fandom_categories(api_url: str, *, session: requests.Session | None = None, timeout: float = 30.0, cache_ttl_hours: float = 170.0,) -> dict[str, list[str]]:
+    cached = _load_cache(api_url, cache_ttl_hours)
+    if cached is not None:
+        total = sum(len(v) for v in cached.values())
+        log.info("[CATALOG] Using cached categories: %d categories, %d titles", len(cached), total,)
+        return cached
+    
+    if session is None:
+        session = requests.Session()
+        session.headers.update({"User-Agent": "GenshinWikiRAG/1.0 (catalog builder)"})
+
+    results: dict[str, list[str]] = {}
+    for category, entity_type in FANDOM_CATEGORY_TO_TYPE:
+        try:
+            titles = _fandom_category_members(
+                api_url, category, session=session, timeout=timeout,
+            )
+        except Exception as exc:
+            log.warning("[CATALOG] Fandom category %r failed: %s: %s", category, type(exc).__name__, exc)
+            continue
+        if titles:
+            results.setdefault(entity_type, []).extend(titles)
+            log.info("[CATALOG] Fandom category=%r type=%s members=%d", category, entity_type, len(titles))
+        time.sleep(0.5)  # respect Fandom rate limits
+    
+    _save_cache(api_url, results)
+    return results
+
 def resolve_catalog_file(value: str) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():
@@ -179,7 +311,7 @@ def load_seed_catalog(path: Path) -> dict:
 
     return catalog
 
-def generate_catalog(conn, seed_catalog):
+def generate_catalog(conn, seed_catalog, *, fandom_api: str | None = None, category_cache_ttl_hours: float = 170.0):
     catalog = dict(seed_catalog)
     audit = []
     candidates = defaultdict(list)
@@ -256,6 +388,48 @@ def generate_catalog(conn, seed_catalog):
         row["method"] = "lead_definition"
         audit.append(row)
 
+    if fandom_api:
+        try:
+            category_map = discover_from_fandom_categories(fandom_api, cache_ttl_hours=category_cache_ttl_hours)
+        except Exception as exc:
+            log.warning("[CATALOG] Fandom category discovery failed: %s: %s", type(exc).__name__, exc)
+            category_map = {}
+
+        for entity_type, titles in category_map.items():
+            for title in titles:
+                key = entity_key(title)
+                if not key:
+                    continue
+
+                # Seed reservation: never overwrite a curated entry.
+                if key in reserved_names:
+                    audit.append({
+                        "name": title, "type": entity_type,
+                        "status": "covered_by_seed",
+                        "canonical_key": reserved_names[key],
+                    })
+                    continue
+
+                # Already discovered (regex or earlier, more specific category).
+                if key in catalog:
+                    audit.append({
+                        "name": title, "type": entity_type,
+                        "status": "already_in_catalog",
+                        "canonical_key": key,
+                    })
+                    continue
+
+                catalog[key] = {
+                    "name": title,
+                    "type": entity_type,
+                    "aliases": [],
+                }
+                audit.append({
+                    "name": title, "type": entity_type,
+                    "status": "fandom_category",
+                    "method": "category_membership",
+                })
+
     return catalog, audit
 
 def export_catalog(catalog, output_path: Path):
@@ -297,10 +471,27 @@ def build_entity_catalog(cfg: dict, conn: sqlite3.Connection) -> dict:
     log.info("[CATALOG] Starting entity discovery...")
     log.info("[CATALOG] Seed catalog=%s", seed_path)
     seed_catalog = load_seed_catalog(seed_path)
+
+    fandom_cfg = ccfg.get("fandom_categories", {}) or {}
+    fandom_api: str | None = None
+    if fandom_cfg.get("enabled", True):
+        for source in cfg.get("sources", []) or []:
+            if source.get("name") == "genshin_wiki" and source.get("api"):
+                fandom_api = str(source["api"])
+                break
+        cache_ttl = float(fandom_cfg.get("cache_ttl_hours", 170.0))
+        log.info("[CATALOG] Fandom category discovery enabled api=%s cache_ttl_hours=%.1f", fandom_api, cache_ttl)
+        if fandom_api is None:
+            fandom_api = str(fandom_cfg.get("api_url") or "https://genshin-impact.fandom.com/api.php")
+        log.info("[CATALOG] Fandom category discovery enabled api=%s", fandom_api)
+    else:
+        cache_ttl = 0.0
+        log.info("[CATALOG] Fandom category discovery disabled")
+
     previous_factory = conn.row_factory
     try:
         conn.row_factory = sqlite3.Row
-        catalog, audit = generate_catalog(conn, seed_catalog,)
+        catalog, audit = generate_catalog(conn, seed_catalog, fandom_api=fandom_api, category_cache_ttl_hours=cache_ttl)
     finally:
         conn.row_factory = previous_factory
 

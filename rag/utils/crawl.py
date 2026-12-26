@@ -10,11 +10,16 @@ class SharedRateLimiter:
         if self.interval_s<=0:
             return
         with self.lock:
-            now=time.monotonic()
-            delay=self.next_allowed-now
-            if delay>0:
-                time.sleep(delay)
-            self.next_allowed=time.monotonic()+self.interval_s
+            now = time.monotonic()
+            delay = self.next_allowed - now
+            if delay <= 0:
+                self.next_allowed = now + self.interval_s
+                return
+        time.sleep(delay)
+        with self.lock:
+            now = time.monotonic()
+            if now > self.next_allowed:
+                self.next_allowed = now + self.interval_s
 
 def limited_get(session, url: str, *, semaphore=None, rate_limiter: SharedRateLimiter | None=None, **kwargs):
     if rate_limiter is not None:

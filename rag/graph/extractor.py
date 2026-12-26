@@ -8,10 +8,14 @@ from .validator import valid_relation
 class GraphExtractor:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        ncfg = cfg.get("neo4j", {})
-        nlp_cfg = cfg.get("nlp", {})
+        ncfg = cfg.get("neo4j", {}) or {}
+        nlp_cfg = ncfg.get("nlp", {}) or {}
         self.method = ncfg.get("extraction_method", "hybrid_nlp")
-        self.nlp = create_nlp(method=self.method, model=nlp_cfg.get("model", "en_core_web_sm"))
+        self.nlp = create_nlp(
+            method=self.method,
+            model=nlp_cfg.get("model", "en_core_web_sm"),
+            device=nlp_cfg.get("device", "cpu"),
+        )
         self.catalog = install_catalog(self.nlp, catalog_path(cfg))
         self.min_confidence = float(ncfg.get("min_relation_confidence", 0.95))
         if not 0 <= self.min_confidence <= 1:

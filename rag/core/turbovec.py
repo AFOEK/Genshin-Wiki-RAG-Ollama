@@ -8,6 +8,8 @@ import time
 
 import numpy as np
 
+from turbovec import IdMapIndex
+
 from core.paths import resolve_db_path, resolve_turbovec_dir
 
 log = logging.getLogger(__name__)

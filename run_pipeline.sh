@@ -11,14 +11,29 @@ MODE="${1:-run}"
 if [[ "$MODE" == run && "${CRON_MODE:-0}" != 1 && ( -n "${SLURM_JOB_ID:-}" || "${RAG_PROFILE:-}" == hpc ) ]]; then
     MODE=local
 fi
+
+case "$MODE" in
+    run|local|embed|nuke|clean_all)
+        LOCK="/tmp/genshin_rag_pipeline.lock"
+        if [ -f "$LOCK" ]; then
+            LOCKED_PID=$(cat "$LOCK" 2>/dev/null || true)
+            if [ -n "${LOCKED_PID:-}" ] && kill -0 "$LOCKED_PID" 2>/dev/null; then
+                if [ "${CRON_MODE:-0}" = "1" ]; then
+                    echo "[LOCK] Already running (PID $LOCKED_PID); skipping"
+                    exit 0
+                fi
+                echo "[LOCK] Already running (PID $LOCKED_PID)" >&2
+                exit 1
+            fi
+            echo "[LOCK] Removing stale lock $LOCK" >&2
+            rm -f "$LOCK"
+        fi
+        echo "$$" > "$LOCK"
+        trap 'rm -f "$LOCK"' EXIT
+        ;;
+esac
+
 if [[ "$MODE" == local || "$MODE" == embed ]]; then
-    # Share the existing cron PID file so a manual build and cron cannot normally overlap.
-    LOCK="/tmp/genshin_rag_pipeline.lock"
-    if ! (set -C; echo "$$" > "$LOCK") 2>/dev/null; then
-        echo "Check the existing pipeline lock before starting a manual run: $LOCK" >&2
-        exit 1
-    fi
-    trap 'rm -f "$LOCK"' EXIT
     if [[ -z ${RAG_PROFILE:-} ]]; then
       if [[ -n ${SLURM_JOB_ID:-} ]]; then
         RAG_PROFILE=hpc
@@ -128,21 +143,6 @@ nuke_all() {
 }
 
 export PATH="$PATH:$HOME/.local/bin"
-
-LOCK="/tmp/genshin_rag_pipeline.lock"
-if [ "${CRON_MODE:-0}" = "1" ]; then
-    if [ -f "$LOCK" ]; then
-        LOCKED_PID=$(cat "$LOCK")
-        if kill -0 "$LOCKED_PID" 2>/dev/null; then
-            echo "Already running (PID $LOCKED_PID), skipping"
-            exit 0
-        else
-            rm -f "$LOCK"
-        fi
-    fi
-    echo $$ > "$LOCK"
-    trap 'rm -f "$LOCK"' EXIT
-fi
 
 sudo renice -n -10 -p $$ 2>/dev/null || true
 

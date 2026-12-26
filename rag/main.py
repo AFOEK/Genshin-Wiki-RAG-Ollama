@@ -1,4 +1,4 @@
-import yaml
+import time
 import logging
 import queue
 import threading
@@ -40,6 +40,8 @@ from adapters.html import crawl_site, crawl_with_browser
 project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
+
+STOP = object()
 
 from fine_tune.train_embed import train_embedding, configure_finetune_embedding, normalize_mode    
 
@@ -310,11 +312,23 @@ def main():
 
             JOIN_TIMEOUT_S = 900
             stuck = []
+            join_deadline = time.monotonic() + JOIN_TIMEOUT_S
             for t in producers:
-                t.join(timeout=JOIN_TIMEOUT_S)
+                remaining = join_deadline - time.monotonic()
+                if remaining <= 0:
+                    if t.is_alive():
+                        stuck.append(t)
+                        log.error("[CRAWLER] STUCK source=%s (shared 900s deadline exhausted)", t.name)
+                        try:
+                            frames = sys._current_frames()
+                            log.error("[CRAWLER] Stack for %s:\n%s", t.name, "".join(traceback.format_stack(frames[t.ident])))
+                        except Exception:
+                            log.exception("[CRAWLER] Couldn't dump stack for %s", t.name)
+                    continue
+                t.join(timeout=remaining)
                 if t.is_alive():
                     stuck.append(t)
-                    log.error("[CRAWLER] STUCK source=%s after %ds — thread still alive", t.name, JOIN_TIMEOUT_S)
+                    log.error("[CRAWLER] STUCK source=%s after shared deadline — thread still alive", t.name)
                     try:
                         frames = sys._current_frames()
                         log.error("[CRAWLER] Stack for %s:\n%s", t.name, "".join(traceback.format_stack(frames[t.ident])))
@@ -322,10 +336,19 @@ def main():
                         log.exception("[CRAWLER] Couldn't dump stack for %s", t.name)
             
             if stuck:
-                log.error("[CRAWLER] %d stuck producer(s): %s — aborting crawl", len(stuck), [t.name for t in stuck])
-            else:
-                q.join()
-                t_ingest.join()
+                log.error("[CRAWLER] %d stuck producer(s): %s — signaling ingest to exit", len(stuck), [t.name for t in stuck])
+                for _ in stuck:
+                    try:
+                        q.put(("__ABORT__", STOP, STOP, STOP, STOP, STOP), timeout=30)
+                    except queue.Full:
+                        log.error("[CRAWLER] queue full for 30s; cannot push abort sentinel — ingest thread may hang")
+                        break
+
+            q.join()
+            t_ingest.join(timeout=120)
+            if t_ingest.is_alive():
+                log.error("[CRAWLER] ingest thread still alive after 120s; aborting pipeline to avoid concurrent SQLite access")
+                raise RuntimeError("ingest thread did not terminate; aborting to avoid DB corruption")
 
         if do_db_repair:
             conn = connect(str(db_path))

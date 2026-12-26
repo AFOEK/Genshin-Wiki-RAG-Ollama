@@ -78,11 +78,14 @@ def wait_for_search_slot(min_interval_s: float) -> None:
     with _search_lock:
         now = time.monotonic()
         delay = min_interval_s - (now - _last_search)
-
-        if delay > 0:
-            time.sleep(delay)
-
-        _last_search = time.monotonic()
+        if delay <= 0:
+            _last_search = now
+            return
+    time.sleep(delay)
+    with _search_lock:
+        now = time.monotonic()
+        if now > _last_search:
+            _last_search = now
 
 def match_policy(url: str, policies: list[SourcePolicy]) -> SourcePolicy | None:
     for policy in policies:
