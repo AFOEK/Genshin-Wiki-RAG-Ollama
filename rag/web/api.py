@@ -108,7 +108,7 @@ def config() -> dict[str, Any]:
     }
 
 @app.post("/ask", response_model=AskResponse)
-def ask(req: AskResponse) -> AskResponse:
+def ask(req: AskRequest) -> AskResponse:
     if not _CFG:
         raise HTTPException(500, "Config not initailized!")
 
