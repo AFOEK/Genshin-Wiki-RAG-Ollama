@@ -17,6 +17,7 @@ dependencies:
   - scikit-learn
   - lightgbm
   - spacy
+  - spacy-model-en_core_web_sm
 
   # --------------------------------------------------------------------------
   # General utilities
@@ -51,7 +52,17 @@ dependencies:
   - pymysql
   - protobuf
   - filelock
+  - seaborn
 
+  #--------------------------------------------------------------------------
+  # Machine learning
+  #--------------------------------------------------------------------------
+  - transformers
+  - datasets
+  - accelerate
+  - sentence-transformers
+  - safetensors
+  - peft
   # --------------------------------------------------------------------------
   # Git
   # --------------------------------------------------------------------------
@@ -99,12 +110,7 @@ dependencies:
   # --------------------------------------------------------------------------
   - pip:
       # Machine learning
-      - transformers
-      - datasets
-      - accelerate
-      - sentence-transformers
-      - safetensors
-      - peft
+      - https://github.com/bitsandbytes-foundation/bitsandbytes/releases/download/continuous-release_main/bitsandbytes-1.33.7.preview-py3-none-manylinux_2_24_aarch64.whl
 
       # Vector quantization
       - turbovec
@@ -119,4 +125,3 @@ dependencies:
 
       # General utilities
       - DrissionPage
-      - seaborn

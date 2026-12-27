@@ -110,17 +110,19 @@ dependencies:
   - sentence-transformers
   - safetensors
   - peft
-  - bitsandbytes=0.49.2=cuda130_py312h921d334_0
+
   # --------------------------------------------------------------------------
   # NLP
   # --------------------------------------------------------------------------
-  - spacy-transformers
+  - spacy-curated-transformers
+  - spacy-model-en_core_web_trf
+
 
   # --------------------------------------------------------------------------
   # Quantum computing
   # --------------------------------------------------------------------------
   - qiskit>=2,<2.7
-  - qiskit-aer-gpu
+  - qiskit-aer
   - qiskit-ibm-runtime=0.45.*
 
   # --------------------------------------------------------------------------
@@ -129,6 +131,8 @@ dependencies:
   - pip:
       # Vector quantization
       - turbovec
+
+      - bitsandbytes==0.49.2
 
       # Quantum computing
       - pennylane
