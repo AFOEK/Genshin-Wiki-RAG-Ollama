@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import argparse
 
+from dotenv import load_dotenv
+from pathlib import Path
+
 from qna.utils import load_cfg
 from qna.engine import answer_question
 from utils.logging_setup import setup_logging
 from core.config import configure_runtime
 
 def main():
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
     ap = argparse.ArgumentParser()
     ap.add_argument("--question", required=True)
     ap.add_argument("--config", default="rag/config.yaml")

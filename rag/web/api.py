@@ -8,6 +8,7 @@ import uvicorn
 
 from pathlib import Path
 from typing import Any
+from dotenv import load_dotenv
 
 RAG_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = RAG_ROOT.parent
@@ -15,7 +16,10 @@ for P in (str(RAG_ROOT), str(PROJECT_ROOT)):
     if P not in sys.path:
         sys.path.insert(0, P)
 
+load_dotenv(PROJECT_ROOT / ".env")
+
 from fastapi import FastAPI, HTTPException
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import Field
 from pydantic.dataclasses import dataclass
@@ -60,7 +64,7 @@ class AskResponse():
 def _init_config(profile, retriever, backend, finetune_mode=None):
     global _CFG, _DEFAULT_RETRIEVER, _DEFAULT_BACKEND, _PROFILE
     _PROFILE = profile
-    _CFG = load_cfg(profile=profile, backend=backend, finetune_mode=finetune_mode)
+    _CFG = load_cfg(path=str(RAG_ROOT / "config.yaml") ,profile=profile, backend=backend, finetune_mode=finetune_mode)
     _DEFAULT_RETRIEVER = retriever or _CFG.get("retrieval", {}).get("default_retriever", "hybrid_all")
     _DEFAULT_BACKEND = None if backend == "finetune" else backend
     setup_logging(
@@ -125,7 +129,7 @@ def ask(req: AskRequest) -> AskResponse:
         )
     except Exception as ex:
         log.exception(f"[API] Answer question failed due to {ex}")
-        raise HTTPException(500, f"{type(ex).__name__: {ex}}") from ex
+        raise HTTPException(500, f"{type(ex).__name__}: {ex}") from ex
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     out = AskResponse(answer=answer, retriever=retriever, elapsed_ms=elapsed_ms)
@@ -157,6 +161,10 @@ def ask(req: AskRequest) -> AskResponse:
             out.context = f"[context fetch failed: {type(exc).__name__}: {exc}]"
 
     return out
+
+_dist = PROJECT_ROOT / "web" / "dist"
+if _dist.is_dir():
+    app.mount("/", StaticFiles(directory=str(_dist), html=True), name="static")
 
 def main():
     ap = argparse.ArgumentParser(description="Genshin RAG QnA API")

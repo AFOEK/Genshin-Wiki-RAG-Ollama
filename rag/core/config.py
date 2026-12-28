@@ -42,7 +42,21 @@ def load_config(profile: str | None = None, config_path: str | Path | None = Non
     if  profile not in VALID_PROFILES:
         raise ValueError(f"Invalid profile '{profile}'. Valid profiles are: {VALID_PROFILES}")
 
-    base_path = (Path(config_path) if config_path else RAG_ROOT / "config.yaml")
+    if config_path is None:
+        base_path = RAG_ROOT / "config.yaml"
+    else:
+        base_path = Path(config_path).expanduser()
+        if not base_path.is_absolute() and not base_path.exists():
+            # Try the repo root first (most callers use "rag/config.yaml")
+            candidate = RAG_ROOT.parent / base_path
+            if candidate.exists():
+                base_path = candidate
+            else:
+                # Fall back to the rag/ directory (some callers use just "config.yaml")
+                candidate = RAG_ROOT / base_path.name
+                if candidate.exists():
+                    base_path = candidate
+                    
     cfg = read_yaml(base_path)
     PROFILE_ROOT = RAG_ROOT.parent / "profile"
     profile_files = {
