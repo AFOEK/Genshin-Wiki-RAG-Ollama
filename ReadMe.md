@@ -85,6 +85,15 @@ Other source definitions (`lunaris`, `naoka`, `homdgcat`, `hakushin`) are disabl
   - [QnA arguments](#qna-arguments)
   - [Available retrievers](#available-retrievers)
   - [Retrieval settings](#retrieval-settings)
+- [Web QnA interface](#web-qna-interface)
+  - [Architecture](#architecture)
+  - [Prerequisites](#prerequisites)
+  - [Development mode (recommended while iterating)](#development-mode-recommended-while-iterating)
+  - [Production build](#production-build)
+  - [Backend options](#backend-options)
+  - [Endpoints](#endpoints)
+  - [Configuration notes](#configuration-notes)
+  - [Common issues](#common-issues)
 - [NLP knowledge graph](#nlp-knowledge-graph)
   - [Neo4j installation](#neo4j-installation)
   - [NLP dependencies](#nlp-dependencies)
@@ -183,7 +192,18 @@ Genshin-Wiki-RAG-Ollama/
 │   ├── core/               # SQLite, configuration, embeddings and indexes
 │   ├── graph/              # Entity catalog, NLP, Neo4j and graph rules
 │   ├── qna/                # Retrieval, reranking and answer generation
-│   └── utils/              # Cleaning, filtering, repair, auditing and logging
+│   ├── utils/              # Cleaning, filtering, repair, auditing and logging
+│   └── web/                # Optional FastAPI backend for the browser UI
+│       └── api.py
+├── web/                    # Optional React + MUI + Tailwind frontend
+│   ├── package.json
+│   ├── vite.config.ts
+│   ├── index.html
+│   └── src/
+│       ├── main.tsx
+│       ├── App.tsx
+│       ├── api.ts
+│       └── index.css
 ├── kaggle_tools/           # Chunk export, upload and result import
 ├── fine_tune/
 │   ├── dataset/             # Train and validation JSONL files
@@ -322,6 +342,29 @@ python rag/test.py --help
 ```
 
 Both help commands should print their arguments without starting a crawl. `CUDA False` is expected on the Pi. If a help command fails, fix the import first.
+
+### Node.js (for the optional web UI)
+
+The browser QnA interface requires Node.js 18+ and npm. Skip this section if you only plan to use `rag/test.py`.
+
+Install using the [official Node.js downloads](https://nodejs.org/) or a version manager. With `nvm`, for example:
+
+```shell
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
+nvm install --lts
+nvm use --lts
+```
+
+Verify:
+```
+node --version    # v20.x or later
+npm --version     # 10.x or later
+```
+Then install the frontend dependencies once from web/:
+```
+cd web
+npm install
+```
 
 ### Ollama server setup
 
@@ -1083,6 +1126,176 @@ The QnA pipeline supports query decomposition, LLM query expansion, multi-hop re
 Cross-encoder and SPLADE models are loaded through the corresponding Python model libraries, not Ollama or llama.cpp GGUF files.
 
 When changing the corpus, index, or model, invalidate outdated retrieval caches as appropriate. For research, disable the cache when measuring uncached retrieval latency.
+
+For a browser-based interface to the same retrieval and generation pipeline, see [Web QnA interface](#web-qna-interface).
+
+## Web QnA interface
+
+The repository includes an optional browser-based QnA interface built with React, Material UI, Tailwind CSS v4, and FastAPI. The backend is a thin wrapper around the same `qna/engine.py::answer_question` used by `rag/test.py` — it adds no new retrieval or generation logic. The frontend is intentionally minimal: no client-side cache, no routing, no state library. The retrieval cache already makes repeated queries effectively instant, so the UI stays simple.
+
+### Architecture
+
+| Component | Location | Purpose |
+| --- | --- | --- |
+| FastAPI backend | `rag/web/api.py` | Exposes `/ask`, `/health`, `/config`, and serves the built frontend |
+| React frontend | `web/` | Single-page UI; calls the backend via `/api/*` in dev or same-origin in prod |
+| Vite dev proxy | `web/vite.config.ts` | Forwards `/api/*` to `http://127.0.0.1:8000` (dev only) |
+
+### Prerequisites
+
+- Node.js 18+ and npm (see [Node.js (for the optional web UI)](#nodejs-for-the-optional-web-ui)).
+- The same Conda environment as `test.py` — it must include `fastapi` and `uvicorn-standard` (both are in `environments/*.yml`).
+- Optional: a populated retrieval cache. Not required; the first request of a new question will simply take longer.
+
+### Development mode (recommended while iterating)
+
+Start both servers from one terminal using `concurrently`:
+
+```shell
+conda activate rag
+cd web
+npm run dev:full
+```
+
+Expected output:
+
+```text
+[api] INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+[web]  VITE v5.x  ready in 412 ms
+[web]  ➜  Local:   http://localhost:5173/
+```
+
+Open `http://localhost:5173`. Requests to `/api/*` are proxied to the backend by Vite — no CORS configuration is required. Ctrl+C stops both processes cleanly (`concurrently -k`).
+
+`dev:full` expands to:
+
+```text
+concurrently -k -n api,web -c blue,green "npm:api" "npm:dev"
+```
+
+where:
+
+- `npm run api` → `python ../rag/web/api.py --profile default --retriever hybrid_all`
+- `npm run dev` → `vite`
+
+> **Note:** `npm run dev:full` requires the Conda environment to be active in the terminal. The backend process spawns `python ../rag/web/api.py`; if `python` does not resolve to the Conda environment, the `[api]` prefix will show `ModuleNotFoundError: No module named 'fastapi'`.
+
+If you prefer separate terminals (matching `test.py`'s flag style):
+
+```shell
+# Terminal 1: API
+python rag/web/api.py --profile default --retriever hybrid_all
+
+# Terminal 2: frontend
+cd web
+npm run dev
+```
+
+### Production build
+
+Build the frontend once:
+
+```shell
+cd web
+npm run build
+```
+
+This produces `web/dist/`. The FastAPI backend serves it automatically when the directory exists. `rag/web/api.py` mounts `web/dist` as static files at the end of the module:
+
+```python
+from fastapi.staticfiles import StaticFiles
+
+_dist = PROJECT_ROOT / "web" / "dist"
+if _dist.is_dir():
+    app.mount("/", StaticFiles(directory=str(_dist), html=True), name="static")
+```
+
+Then a single process serves the API and UI on the same origin:
+
+```shell
+python rag/web/api.py --profile default --retriever hybrid_all --host 0.0.0.0 --port 8000
+```
+
+Visit `http://localhost:8000`. Because the frontend and backend share an origin, no `/api/*` prefix or proxy is needed — `fetch('/ask')` and `fetch('/health')` reach the backend directly.
+
+`--host 0.0.0.0` exposes the server on your LAN (e.g. from a phone on the same network). There is no authentication layer — keep it on trusted networks only.
+
+### Backend options
+
+`rag/web/api.py` accepts the same config-related flags as `test.py`:
+
+| Argument | Default | Function |
+| --- | --- | --- |
+| `--profile` | Automatic | `default`, `rpi5`, or `hpc` |
+| `--retriever` | `retrieval.default_retriever` | Same names as `test.py` |
+| `--backend` | None | `ollama`, `llamacpp`, `llama.cpp`, or `finetune` |
+| `--finetune` | `peft.mode` | `lora` or `dvora` with `--backend finetune` |
+| `--host` | `127.0.0.1` | Bind address; use `0.0.0.0` for LAN access |
+| `--port` | `8000` | Bind port |
+
+Per-request parameters controlled from the UI or a direct POST:
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `question` | required | Must be non-empty |
+| `retriever` | config default | Same names as `test.py` |
+| `direct_top_k` | `12` | Integer, 1–200 |
+| `broad_top_k` | `60` | Integer, 1–500 |
+| `show_context` | `false` | When `true`, the response includes retrieved chunks |
+
+### Endpoints
+
+| Endpoint | Method | Description |
+| --- | --- | --- |
+| `/` | GET | The React SPA (when `web/dist/` exists) |
+| `/ask` | POST | `{question, retriever?, direct_top_k?, broad_top_k?, show_context?}` → `{answer, retriever, elapsed_ms, context?, chunks?}` |
+| `/health` | GET | `{status, profile, default_retriever, backend}` |
+| `/config` | GET | Loaded models, index modes, and enabled feature flags |
+| `/docs` | GET | FastAPI's auto-generated Swagger UI |
+
+Test the backend directly without the UI:
+
+```shell
+curl -s -X POST http://127.0.0.1:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "Who created Albedo?", "show_context": true}' \
+  | jq
+```
+
+### Configuration notes
+
+- **`.env` loading** — `rag/web/api.py` calls `load_dotenv(PROJECT_ROOT / ".env")` at import time. Neo4j credentials from `.env` work without manual export. `test.py` does not load `.env`; if you run graph retrieval from the CLI, export the variables or apply the same fix.
+- **Config path resolution** — the API resolves `rag/config.yaml` against the repository root (`RAG_ROOT / "config.yaml"`), not the current working directory. This is what makes `npm run dev:full` work even though npm's CWD is `web/`.
+- **Retrieval cache** — the same `retrieval_cache` used by `test.py`. Repeated questions from the UI retrieve in < 1 ms; only the first retrieval of a new question is slow.
+- **CORS** — allowed origins are `http://localhost:5173` and `http://127.0.0.1:5173` (the Vite dev server). In production, the frontend is same-origin with the API, so CORS does not apply.
+
+### Stack-specific notes
+
+- **Tailwind v4 + MUI coexistence** — handled via CSS Cascade Layers. `web/src/index.css` declares `@layer theme, base, mui, components, utilities;` **before** `@import 'tailwindcss';`. `web/src/main.tsx` wraps the app in `<StyledEngineProvider enableCssLayer>` with a matching `<GlobalStyles styles="@layer theme, base, mui, components, utilities;" />`. Without this, Tailwind's `preflight` reset and MUI's `CssBaseline` fight each other.
+- **MUI v7 prop migration** — `Stack`'s `alignItems`/`flexWrap` and `TextField`'s `inputProps` moved to `sx`/`slotProps` in MUI v7. The frontend uses the new forms: `sx={{ alignItems: 'center' }}`, `slotProps={{ htmlInput: { min, max } }}`. Passing the old direct props produces React DOM warnings but still renders.
+- **No `tailwind.config.js` or `postcss.config.js`** — Tailwind v4 is configured in CSS via `@theme`. `vite.config.ts` only adds the `@tailwindcss/vite` plugin.
+- **TypeScript type-only imports** — `AskRequest`, `AskResponse`, `Chunk`, `HealthResponse` are interfaces. `App.tsx` uses `import type { ... } from './api'` to avoid runtime import errors (interfaces are erased from JS).
+
+### Common issues
+
+| Problem | Cause | Fix |
+| --- | --- | --- |
+| `ECONNREFUSED 127.0.0.1:8000` in Vite proxy | Backend not running or crashed | Check the `[api]` prefix in the concurrent output; restart the backend |
+| `422 Unprocessable Entity` on `/ask` with `missing: answer, elapsed_ms` | Endpoint parameter typed as `AskResponse` instead of `AskRequest` | Fix the `ask()` signature in `rag/web/api.py` |
+| `ModuleNotFoundError: No module named 'fastapi'` under `npm run dev:full` | Terminal not in the Conda environment | `conda activate rag` before running npm |
+| Browser: `The requested module ... doesn't provide an export named: 'AskResponse'` | TypeScript interface imported as a runtime value | `import type { AskResponse } from './api'` |
+| `FileNotFoundError: rag/config.yaml` under `npm run dev:full` | CWD is `web/`; relative path resolved from there | Pass `path=str(RAG_ROOT / "config.yaml")` to `load_cfg` in `api.py`, or apply the config-loader fix in `rag/core/config.py` |
+| `[NEO4J] Password environment variable not set` in API logs | `.env` not loaded before Neo4j client init | Add `load_dotenv(PROJECT_ROOT / ".env")` at the top of `rag/web/api.py` |
+| `Ollama generation failed after 3 attempts ... 404` on claim validation | `unsupported_claim_detection.model` is not installed in Ollama | `ollama pull <model>`, switch to an installed one (e.g. `qwen3.5:9b`), or set `unsupported_claim_detection.enabled: false` |
+| `ValueError: Invalid format specifier` in API 500 | f-string typo in exception handler | `f"{type(exc).__name__}: {exc}"` — colon outside the braces |
+| MUI: `React does not recognize the 'alignItems' prop` | MUI v7 removed convenience props | Use `sx={{ alignItems: 'center' }}` on `Stack`, `slotProps={{ htmlInput: { ... } }}` on `TextField` |
+
+### What the UI does not include
+
+- **Streaming tokens** — `/ask` blocks until generation completes. Streaming would require adding a streaming generator in `qna/generators.py::ollama_generate` and an SSE endpoint in `api.py`.
+- **Conversation history** — each request is independent. The QnA engine is single-turn by design.
+- **Authentication** — the API binds to `127.0.0.1` by default. Add auth before using `--host 0.0.0.0` on an untrusted network.
+- **Client-side cache** — none. The backend retrieval cache is the source of truth.
 
 ## NLP knowledge graph
 
