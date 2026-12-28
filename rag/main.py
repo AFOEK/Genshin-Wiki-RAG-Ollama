@@ -1,10 +1,10 @@
-import time
 import logging
 import queue
 import threading
 import argparse
 import sys
-import traceback
+
+from concurrent.futures import ThreadPoolExecutor
 
 from dotenv import load_dotenv
 from copy import deepcopy
@@ -41,7 +41,6 @@ project_root = Path(__file__).resolve().parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-STOP = object()
 
 from fine_tune.train_embed import train_embedding, configure_finetune_embedding, normalize_mode    
 
@@ -302,53 +301,24 @@ def main():
                     continue
 
                 log.info("[CRAWLER] source=%s kind=%s workers=%d rate_limit_s=%s", name, kind, 1 if kind=="github" else crawl_workers, s.get("rate_limit_s","n/a"))
-                t = threading.Thread(target=producer, args=(name, docs_iter, q, source_filters), name=f"[THREAD_SOURCE: {name}]")
-                producers.append(t)
+                producers.append((name, docs_iter, source_filters,))
 
-            t_ingest = threading.Thread(target=ingest_consumer, args=(len(producers), q, str(db_path), embed_fn, cfg, filters, tier_map, weight_map, embed_workers, embed_queue_size))
-            t_ingest.start()
-            for t in producers:
-                t.start()
+            if not producers:
+                raise RuntimeError("[CRAWLER] No enabled sources to crawl")
 
-            JOIN_TIMEOUT_S = 900
-            stuck = []
-            join_deadline = time.monotonic() + JOIN_TIMEOUT_S
-            for t in producers:
-                remaining = join_deadline - time.monotonic()
-                if remaining <= 0:
-                    if t.is_alive():
-                        stuck.append(t)
-                        log.error("[CRAWLER] STUCK source=%s (shared 900s deadline exhausted)", t.name)
-                        try:
-                            frames = sys._current_frames()
-                            log.error("[CRAWLER] Stack for %s:\n%s", t.name, "".join(traceback.format_stack(frames[t.ident])))
-                        except Exception:
-                            log.exception("[CRAWLER] Couldn't dump stack for %s", t.name)
-                    continue
-                t.join(timeout=remaining)
-                if t.is_alive():
-                    stuck.append(t)
-                    log.error("[CRAWLER] STUCK source=%s after shared deadline — thread still alive", t.name)
-                    try:
-                        frames = sys._current_frames()
-                        log.error("[CRAWLER] Stack for %s:\n%s", t.name, "".join(traceback.format_stack(frames[t.ident])))
-                    except Exception:
-                        log.exception("[CRAWLER] Couldn't dump stack for %s", t.name)
-            
-            if stuck:
-                log.error("[CRAWLER] %d stuck producer(s): %s — signaling ingest to exit", len(stuck), [t.name for t in stuck])
-                for _ in stuck:
-                    try:
-                        q.put(("__ABORT__", STOP, STOP, STOP, STOP, STOP), timeout=30)
-                    except queue.Full:
-                        log.error("[CRAWLER] queue full for 30s; cannot push abort sentinel — ingest thread may hang")
-                        break
+            if (embed_workers < 1 or embed_queue_size < 1 or document_queue_size < 1):
+                raise ValueError("[CRAWLER] Workers and queue sizes must be positive")
 
-            q.join()
-            t_ingest.join(timeout=120)
-            if t_ingest.is_alive():
-                log.error("[CRAWLER] ingest thread still alive after 120s; aborting pipeline to avoid concurrent SQLite access")
-                raise RuntimeError("ingest thread did not terminate; aborting to avoid DB corruption")
+            cancel = threading.Event()
+            with ThreadPoolExecutor(max_workers=len(producers), thread_name_prefix="source",) as pool:
+                try:
+                    futures = [pool.submit(producer, name, docs_iter, q, source_filters, cancel,) for name, docs_iter, source_filters in producers]
+                    ingest_consumer(len(producers), q, str(db_path), embed_fn, cfg, filters, tier_map, weight_map, embed_workers, embed_queue_size,)
+                    for future in futures:
+                        future.result()
+
+                finally:
+                    cancel.set()
 
         if do_db_repair:
             conn = connect(str(db_path))
@@ -358,6 +328,7 @@ def main():
                 log.info("[REPAIR] docs_no_active_chunks: found=%d repaired=%d | missing_embeddings: found=%d repaired=%d", rep["docs_no_active_chunks_found"], rep["docs_no_active_chunks_repaired"], rep["chunks_missing_embeddings_found"], rep["chunks_missing_embeddings_repaired"])
             except Exception:
                 log.exception("[REPAIR] Database repair failed")
+                rasie
             finally:
                 try:
                     conn.close()

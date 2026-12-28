@@ -83,10 +83,22 @@ def embed_batch_resilient(embed_fn, prepared_jobs, min_chars, worker_id):
         right = embed_batch_resilient(embed_fn, prepared_jobs[mid:], min_chars, worker_id)
         return left + right
 
-def producer(source_name: str, docs_iter, out_q: queue.Queue, source_filters=None):
+def producer(source_name: str, docs_iter, out_q: queue.Queue, source_filters=None, cancel: threading.Event | None = None,):
+    def send(item) -> bool:
+        while cancel is None or not cancel.is_set():
+            try:
+                out_q.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                continue
+
+        return False
+
     produced = 0
     try:
         for item in docs_iter:
+            if cancel is not None and cancel.is_set():
+                return
             if len(item) == 5:
                 url, title, text, last_modified, etag = item
             elif len(item) == 3:
@@ -106,26 +118,23 @@ def producer(source_name: str, docs_iter, out_q: queue.Queue, source_filters=Non
 
             minimum_chars = (800 if source_name == "game8" else 100)
             if len(text.strip()) < minimum_chars:
-                log.warning(
-                    "[PRODUCER] [%s] skipped short text "
-                    "url=%s chars=%d",
-                    source_name,
-                    url,
-                    len(text.strip()),
-                )
+                log.warning("[PRODUCER] [%s] skipped short text url=%s chars=%d", source_name, url, len(text.strip()),)
                 continue
 
-            if out_q.full():
-                log.warning("[PRODUCER] [%s] doc queue FULL; waiting...", source_name)
-            out_q.put((source_name, url, title, text, last_modified, etag))
+            if not send((source_name, url, title, text, last_modified, etag,)):
+                return
+
             produced += 1
-            if produced % out_q.maxsize == 0:
-                log.info("[PRODUCER] [%s] produced=%d q=%d", source_name, produced, out_q.qsize())
+            if out_q.maxsize > 0 and produced % out_q.maxsize == 0:
+                log.info("[PRODUCER] [%s] produced=%d q=%d", source_name, produced, out_q.qsize(),)
+
     except Exception:
-        log.exception("[PRODUCER] [%s] crashed", source_name)
+        log.exception("[PRODUCER] [%s] crashed", source_name,)
+        raise
+
     finally:
-        out_q.put((source_name, STOP, STOP, STOP, STOP, STOP))
-        log.info("[PRODUCER] [%s] finished produced=%d", source_name, produced)
+        send((source_name, STOP, STOP, STOP, STOP, STOP))
+        log.info("[PRODUCER] [%s] finished produced=%d", source_name, produced,)
 
 def embed_worker(embed_fn: Callable, embed_q: queue.Queue, res_q: queue.Queue, cfg: dict, worker_id: int):
     max_chars = int(cfg.get("pipeline", {}).get("max_embed_chars", 1800))
@@ -176,6 +185,8 @@ def embed_worker(embed_fn: Callable, embed_q: queue.Queue, res_q: queue.Queue, c
                 prepared_jobs.append((job, safe_txt))
 
             if not prepared_jobs:
+                if stop_after_batch:
+                    return
                 continue
 
             started = time.perf_counter()
@@ -205,8 +216,9 @@ def embed_worker(embed_fn: Callable, embed_q: queue.Queue, res_q: queue.Queue, c
         finally:
             for _ in jobs:
                 embed_q.task_done()
-            if stop_after_batch:
-                return
+
+        if stop_after_batch:
+            return
 
 def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_fn: Callable[[str], tuple[bytes, int]], cfg: dict, filters, tier_map: dict, weight_map: dict, embed_workers: int = 2, embed_queue_size: int = 200):
     log.info("[INGEST] start db_path=%s producers=%d embed_workers=%d",db_path, num_producers, embed_workers)
@@ -216,11 +228,7 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
 
     workers = []
     for wid in range(embed_workers):
-        t = threading.Thread(
-            target=embed_worker,
-            args=(embed_fn, embed_q, embed_res_q, cfg, wid),
-            daemon=False,
-        )
+        t = threading.Thread(target=embed_worker, args=(embed_fn, embed_q, embed_res_q, cfg, wid), daemon=False,)
         t.start()
         workers.append(t)
 
@@ -231,7 +239,8 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
     inserted_since_commit = 0
 
     def drain_results(max_n: int = 200) -> int:
-        nonlocal pending_embeds, last_commit, inserted_since_commit
+        nonlocal pending_embeds, last_commit
+        nonlocal inserted_since_commit, failed
         drained = 0
         batch = []
 
@@ -242,8 +251,12 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
                 break
             try:
                 if res.vec is not None and res.dims is not None:
-                    batch.append((res.chunk_id, res.dims, res.vec))
+                    batch.append((res.chunk_id, res.dims, res.vec,))
                     inserted_since_commit += 1
+                else:
+                    failed += 1
+                    log.error("[INGEST] Missing vector chunk_id=%s", res.chunk_id,)
+
                 pending_embeds -= 1
             finally:
                 embed_res_q.task_done()
@@ -251,10 +264,7 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
 
         if batch:
             cur = conn.cursor()
-            cur.executemany(
-                "INSERT OR REPLACE INTO embeddings(chunk_id, dims, vector) VALUES(?, ?, ?)",
-                batch
-            )
+            cur.executemany("INSERT OR REPLACE INTO embeddings(chunk_id, dims, vector) VALUES(?, ?, ?)", batch)
 
         now = time.monotonic()
         if inserted_since_commit >= 2500 or (inserted_since_commit > 0 and now - last_commit >= 3.0):
@@ -302,7 +312,6 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
                             time.sleep(0.01)
 
                 drain_results(600)
-
                 total = processed + skipped + failed
                 if total and total % embed_queue_size == 0:
                     log.info("[INGEST] processed=%d skipped=%d failed=%d doc_q=%d pending=%d embed_q=%d res_q=%d", processed, skipped, failed, doc_q.qsize(), pending_embeds, embed_q.qsize(), embed_res_q.qsize())
@@ -338,4 +347,7 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
         except Exception:
             pass
 
-    log.info("[INGEST] DONE processed=%d skipped=%d failed=%d", processed, skipped, failed)
+        log.info("[INGEST] DONE processed=%d skipped=%d failed=%d", processed, skipped, failed,)
+
+    if failed:
+        raise RuntimeError(f"[INGEST] {failed} document or embedding failures")
