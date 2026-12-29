@@ -4,15 +4,22 @@ from functools import lru_cache
 from sentence_transformers import SparseEncoder
 from pathlib import Path
 from scipy import sparse
+from contextlib import closing
+from tempfile import TemporaryDirectory
+from filelock import FileLock
 
 import numpy as np
 import logging
 import torch
 import json
 import shutil
+import os
+import sqlite3
+import hashlib
 
 from utils.io import write_json_atomic
-from .db import read_only_connect, connect
+from utils.hashing import sha256_text
+from .db import connect
 from .paths import resolve_db_path, resolve_splade_dir, resolve_cache_folder
 
 log = logging.getLogger(__name__)
@@ -206,11 +213,7 @@ def build_splade_from_sqlite(cfg: dict, *, overwrite: bool = False, limit: int |
     db_path = resolve_db_path(cfg)
     splade_dir = resolve_splade_dir(cfg)
     current_dir = splade_dir / "current"
-    manifest_path = (current_dir / "manifest.json")
-    if overwrite and current_dir.exists():
-        shutil.rmtree(current_dir)
-
-    current_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = current_dir / "manifest.json"
     model_name = str(splade_cfg["model"])
     device = resolve_splade_device(splade_cfg.get("device", "auto"))
     batch_size = int(splade_cfg.get("batch_size", 4))
@@ -231,177 +234,229 @@ def build_splade_from_sqlite(cfg: dict, *, overwrite: bool = False, limit: int |
     parameter = next(model.parameters())
     log.info("[SPLADE] vocabulary=%d hidden=%s device=%s dtype=%s batch=%d block=%d", vocabulary_size, getattr(model.transformers_model.config, "hidden_size", None), parameter.device, parameter.dtype, batch_size, encode_block_size)
     
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    else:
+    if min(batch_size, shard_size, vocabulary_size) < 1:
+        raise ValueError("SPLADE sizes must be positive")
+
+    if limit is not None and limit < 1:
+        raise ValueError("SPLADE limit must be positive")
+
+    spec = {
+        "model": model_name,
+        "vocabulary_size": vocabulary_size,
+        "max_length": max_length,
+        "max_active_dims": max_active_dims,
+        "precision": str(parameter.dtype),
+        "matrix_method": matrix_method,
+        "shard_size": shard_size,
+        "revision": splade_cfg.get("index_revision", 1),
+    }
+
+    encode = (encode_documents_to_csr if matrix_method == "csr" else encode_documents_to_csc)
+    with (FileLock(str(splade_dir / "build.lock"), timeout=0), closing(connect(str(db_path))) as conn, closing(sqlite3.connect(splade_dir / "vectors.sqlite3")) as cache):
+        previous = splade_dir / "current.old"
+        if previous.exists() and not current_dir.exists():
+            log.warning("[SPLADE] Recovering previous index")
+            previous.rename(current_dir)
+
+        cache.execute("""
+            CREATE TABLE IF NOT EXISTS vectors (
+                id INTEGER PRIMARY KEY,
+                sig TEXT,
+                cols BLOB,
+                vals BLOB
+            )""")
+
+        cache.execute("""
+            CREATE TEMP TABLE active (
+                id INTEGER PRIMARY KEY
+            )""")
+
+        generation = cache.execute("PRAGMA user_version").fetchone()[0]
+        if overwrite:
+            generation += 1
+            with cache:
+                cache.execute("DELETE FROM vectors")
+                cache.execute(f"PRAGMA user_version = {generation}")
+
+        prefix = json.dumps([spec, generation], sort_keys=True,)
+        version = conn.execute("PRAGMA data_version").fetchone()[0]
+        hashes = {}
+        last = 0
+        total = 0
+        built = 0
+        while rows := _fetch_active_chunks(conn, after_chunk_id=last, limit=encode_block_size,):
+            last = rows[-1]["chunk_id"]
+            known = dict(
+                cache.execute(
+                    """
+                    SELECT id, sig
+                    FROM vectors
+                    WHERE id BETWEEN ? AND ?
+                    """, (rows[0]["chunk_id"], last)))
+
+            todo = []
+            for row in rows:
+                cid = row["chunk_id"]
+                text = (
+                    f"{row['title'] or ''}\n"
+                    f"{row['text'] or ''}"
+                ).strip() or "[empty chunk]"
+
+                sig = sha256_text(f"{prefix}\n{cid}\n{text}")
+                name = f"shard_{(cid - 1) // shard_size:05d}"
+                if name not in hashes:
+                    hashes[name] = hashlib.sha256()
+
+                hashes[name].update(sig.encode())
+                if known.get(cid) != sig:
+                    todo.append((cid, sig, text))
+
+            batch = (todo if limit is None else todo[:limit - built])
+            with cache:
+                cache.executemany(
+                    "INSERT INTO active VALUES (?)",
+                    ((r["chunk_id"],) for r in rows))
+
+                if batch:
+                    m = encode(model, [r[2] for r in batch], batch_size=batch_size, max_active_dims=max_active_dims,).tocsr()
+                    if (m.shape != (len(batch), vocabulary_size) or not np.isfinite(m.data).all()):
+                        raise RuntimeError("[SPLADE] Invalid encoder output")
+
+                    for i, (cid, sig, _) in enumerate(batch):
+                        a, b = m.indptr[i:i + 2]
+                        cache.execute(
+                            """
+                            INSERT OR REPLACE INTO vectors
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (cid, sig, m.indices[a:b].astype("<i4").tobytes(), m.data[a:b].astype("<f4").tobytes()))
+
+            built += len(batch)
+            total += len(rows)
+            if batch:
+                log.info("[SPLADE] checkpoint scanned=%d encoded=%d", total, built,)
+
+            if len(batch) < len(todo):
+                log.info("[SPLADE] Limit reached, current index unchanged")
+                return {
+                    "chunk_count": built,
+                    "shard_count": 0,
+                    "completed": False,
+                }
+
+        if not total:
+            raise RuntimeError("[SPLADE] Empty corpus, current index unchanged")
+
+        with cache:
+            cache.execute("""
+                DELETE FROM vectors
+                WHERE id NOT IN (SELECT id FROM active)
+            """)
+
         manifest = {
+            **spec,
             "format": "scipy_csc_memmap_v1",
-            "model": model_name,
-            "matrix_method": matrix_method,
-            "vocabulary_size": vocabulary_size,
-            "max_length": max_length,
-            "max_active_dims": max_active_dims,
-            "shard_size": shard_size,
-            "last_chunk_id": 0,
-            "chunk_count": 0,
-            "shard_count": 0,
-            "completed": False,
+            "last_chunk_id": last,
+            "chunk_count": total,
+            "shard_count": len(hashes),
+            "completed": True,
+            "fingerprints": {k: v.hexdigest() for k, v in hashes.items()},
         }
 
-        write_json_atomic(manifest_path, manifest)
+        old = {}
+        if manifest_path.exists() and not overwrite:
+            old = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    initial_watermark = int(manifest["last_chunk_id"])
-    expected = {
-        "model": model_name,
-        "matrix_method": matrix_method,
-        "vocabulary_size": (vocabulary_size),
-        "max_length": max_length,
-        "max_active_dims": (max_active_dims)}
-
-    for key, expected_value in expected.items():
-        actual_value = manifest.get(key)
-        if actual_value != expected_value:
-            raise RuntimeError(f"SPLADE manifest mismatch: {key}={actual_value!r}, expected={expected_value!r}. Rebuild with overwrite=True.")
-
-    conn = read_only_connect(str(db_path))
-    built_this_run = 0
-    exhausted = False
-
-    try:
-        while limit is None or built_this_run < limit:
-            target_rows = (shard_size if limit is None else min(shard_size, limit - built_this_run))
-            if target_rows <= 0:
-                break
-
-            shard_matrices = []
-            shard_chunk_ids: list[int] = []
-            last_chunk_id = int(manifest["last_chunk_id"])
-
-            while len(shard_chunk_ids) < target_rows:
-                fetch_size = min(encode_block_size, target_rows - len(shard_chunk_ids))
-                rows = _fetch_active_chunks(conn, after_chunk_id=last_chunk_id, limit=fetch_size)
-
-                if not rows:
-                    exhausted = True
-                    break
-
-                texts = [(f"{row['title'] or ''}\n{row['text'] or ''}").strip() or "[empty chunk]" for row in rows]
-                if matrix_method == "csc":
-                    batch_matrix = encode_documents_to_csc(model, texts, batch_size=batch_size, max_active_dims=max_active_dims)
-                elif matrix_method == "csr":
-                    batch_matrix = encode_documents_to_csr(model, texts, batch_size=batch_size, max_active_dims=max_active_dims)
-
-                if batch_matrix.shape[1] != vocabulary_size:
-                    raise RuntimeError(f"SPLADE vocabulary mismatch: matrix={batch_matrix.shape[1]} model={vocabulary_size}")
-
-                batch_ids = [int(row["chunk_id"]) for row in rows]
-                shard_matrices.append(batch_matrix)
-                shard_chunk_ids.extend(batch_ids)
-                last_chunk_id = batch_ids[-1]
-                log.info("[SPLADE] encoded run=%d " "current_shard=%d/%d " "last_chunk_id=%d", built_this_run + len(shard_chunk_ids), len(shard_chunk_ids), target_rows, last_chunk_id,)
-
-            if not shard_chunk_ids:
-                break
-
-            if matrix_method == "csc":
-                shard_matrix = sparse.vstack(shard_matrices, format="csc", dtype=np.float32)
-            elif matrix_method == "csr":
-                shard_matrix = sparse.vstack(shard_matrices, format="csr", dtype=np.float32).tocsc()
-            else:
-                raise ValueError(f"Unsupported SPLADE matrix_method: {matrix_method!r}. Expected 'csr' or 'csc'.")
-                
-            chunk_ids = np.asarray(shard_chunk_ids, dtype=np.int64,)
-            shard_number = int(manifest["shard_count"])
-            shard_name = (f"shard_{shard_number:05d}")
-            temporary_dir = (current_dir / f".{shard_name}.tmp")
-            final_dir = (current_dir / shard_name)
-
-            if temporary_dir.exists():
-                shutil.rmtree(temporary_dir)
-
-            if final_dir.exists():
-                shutil.rmtree(final_dir)
-
-            save_csc_shard(temporary_dir, shard_matrix, chunk_ids,)
+        with TemporaryDirectory(dir=splade_dir, prefix="build_",) as tmp:
+            stage = Path(tmp)
+            changed = (old != manifest or {p.name for p in current_dir.glob("shard_*")} != set(hashes))
             required_files = (
+                "meta.json",
                 "data.npy",
                 "indices.npy",
                 "indptr.npy",
                 "chunk_ids.npy",
-                "meta.json",
             )
+            for name, digest in manifest["fingerprints"].items():
+                src = current_dir / name
+                if (old.get("fingerprints", {}).get(name) == digest and all((src / f).is_file() for f in required_files)):
+                    continue
 
-            missing_files = [name for name in required_files if not (temporary_dir / name).is_file()]
+                changed = True
+                start = int(name.split("_")[1]) * shard_size
+                log.info("[SPLADE] Rebuilding %s", name)
+                _write_range(cache, stage / name, start, shard_size, vocabulary_size,)
 
-            if missing_files:
-                raise RuntimeError(f"SPLADE shard save incomplete: missing={missing_files}")
+            if changed:
+                for name in hashes:
+                    if not (stage / name).exists():
+                        shutil.copytree(current_dir / name, stage / name, copy_function=_link_or_copy,)
 
-            temporary_dir.replace(final_dir)
-            manifest["last_chunk_id"] = (last_chunk_id)
-            manifest["chunk_count"] = (int(manifest["chunk_count"]) + len(shard_chunk_ids))
-            manifest["shard_count"] = (shard_number + 1)
-            manifest["completed"] = exhausted
-            
-            write_json_atomic(manifest_path, manifest)
-            built_this_run += len(shard_chunk_ids)
-            average_active_dims = (shard_matrix.nnz / max(shard_matrix.shape[0], 1))
-            log.info("[SPLADE] saved shard=%d rows=%d nnz=%d avg_active_dims=%.2f", shard_number, shard_matrix.shape[0], shard_matrix.nnz, average_active_dims,)
+                write_json_atomic(stage / "manifest.json", manifest,)
+                if previous.exists():
+                    shutil.rmtree(previous)
 
-            del shard_matrix
-            del shard_matrices
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("PRAGMA data_version").fetchone()[0] != version:
+                    raise RuntimeError("[SPLADE] SQLite changed during build. Retry without overwrite.")
 
-            if exhausted:
-                break
-    finally:
-        conn.close()
+                if changed:
+                    if current_dir.exists():
+                        current_dir.rename(previous)
 
-    rw_conn = connect(str(db_path))
+                    try:
+                        stage.rename(current_dir)
+                    except OSError:
+                        if (previous.exists() and not current_dir.exists()):
+                            previous.rename(current_dir)
+                        raise
+                conn.execute("DELETE FROM splade_dirty_docs")
+
+        log.info("[SPLADE] active=%d encoded=%d published=%s", total, built, changed,)
+        return manifest
+
+def _link_or_copy(src, dst):
     try:
-        dirty_rows = rw_conn.execute(
-            """
-            SELECT DISTINCT c.chunk_id, d.title, c.text
-            FROM splade_dirty_docs sd
-            JOIN chunks c ON c.doc_id = sd.doc_id
-            JOIN docs d ON d.doc_id = c.doc_id
-            WHERE c.is_active = 1
-            AND c.chunk_id <= ?
-            ORDER BY c.chunk_id
-            """,
-            (initial_watermark,),
-        ).fetchall()
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
 
-        if dirty_rows:
-            texts = [(f"{row['title'] or ''}\n{row['text'] or ''}").strip() or "[empty chunk]" for row in dirty_rows]
+def _write_range(cache, path, start, size, dims):
+    ids = []
+    ptr = [0]
 
-            if matrix_method == "csc":
-                reactivated_matrix = encode_documents_to_csc(model, texts, batch_size=batch_size, max_active_dims=max_active_dims)
-            else:
-                reactivated_matrix = encode_documents_to_csr(model, texts, batch_size=batch_size, max_active_dims=max_active_dims).tocsc()
+    cols = bytearray()
+    vals = bytearray()
 
-            reactivated_ids = np.asarray([int(r["chunk_id"]) for r in dirty_rows], dtype=np.int64)
+    rows = cache.execute(
+        """
+        SELECT id, cols, vals
+        FROM vectors
+        WHERE id > ?
+          AND id <= ?
+        ORDER BY id
+        """,
+        (start, start + size))
 
-            reactivated_dir = current_dir / "shard_reactivated"
-            tmp_reactivated_dir = current_dir / ".shard_reactivated.tmp"
-            if tmp_reactivated_dir.exists():
-                shutil.rmtree(tmp_reactivated_dir)
-            if reactivated_dir.exists():
-                shutil.rmtree(reactivated_dir)
+    for cid, c, v in rows:
+        if len(c) != len(v) or len(c) % 4:
+            raise RuntimeError(f"[SPLADE] Invalid SPLADE cache row {cid}")
 
-            save_csc_shard(tmp_reactivated_dir, reactivated_matrix, reactivated_ids)
-            tmp_reactivated_dir.replace(reactivated_dir)
+        ids.append(cid)
+        cols.extend(c)
+        vals.extend(v)
+        ptr.append(len(cols) // 4)
 
-            log.info("[SPLADE] rebuilt reactivated/edited-chunk shard rows=%d", len(reactivated_ids))
+    matrix = sparse.csr_matrix((np.frombuffer(vals, "<f4"), np.frombuffer(cols, "<i4"), ptr), shape=(len(ids), dims))
+    matrix.check_format(full_check=True)
+    if not ids or not np.isfinite(matrix.data).all():
+        raise RuntimeError("[SPLADE] Invalid shard")
 
-        rw_conn.execute("DELETE FROM splade_dirty_docs")
-        rw_conn.commit()
-    finally:
-        rw_conn.close()
-    
-    if exhausted and not manifest.get("completed", False):
-        manifest["completed"] = True
-        write_json_atomic(manifest_path, manifest)
-    log.info("[SPLADE] build finished built_this_run=%d total=%d shards=%d completed=%s", built_this_run, manifest["chunk_count"], manifest["shard_count"], manifest["completed"])
-    return dict(manifest)
+    save_csc_shard(path, matrix, np.asarray(ids, dtype=np.int64),)
+    check, saved, _ = load_csc_shard(path)
+    if (not np.array_equal(saved, ids) or check.shape != matrix.shape or check.nnz != matrix.nnz):
+        raise RuntimeError(f"[SPLADE] Invalid saved shard {path}")
 
 def _fetch_active_chunks(conn, *, after_chunk_id: int, limit: int):
     return conn.execute(
@@ -411,9 +466,9 @@ def _fetch_active_chunks(conn, *, after_chunk_id: int, limit: int):
             d.title,
             c.text
         FROM chunks c
-        JOIN docs d
-          ON d.doc_id = c.doc_id
+        JOIN docs d ON d.doc_id = c.doc_id
         WHERE c.is_active = 1
+          AND COALESCE(d.status, 1) = 1
           AND c.chunk_id > ?
         ORDER BY c.chunk_id
         LIMIT ?

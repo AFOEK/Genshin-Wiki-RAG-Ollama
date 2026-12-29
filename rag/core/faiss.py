@@ -3,12 +3,15 @@ from __future__ import annotations
 import json, time, logging, shutil, os, faiss
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
 import numpy as np
 
 from core.paths import resolve_db_path, resolve_faiss_dir
 from core.db import read_only_connect
 from core.embed import embedding_model_name
 from core.config import resolve_thread_count
+from utils.audit import audit_faiss_against_sqlite
 
 log = logging.getLogger(__name__)
 
@@ -29,34 +32,43 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
     if current_dir.exists() and not overwrite:
         raise RuntimeError(f"[FAISS] {current_dir} exists; pass overwrite=True to rebuild")
     
-    build_dir = faiss_root / f"tmp_build_{int(time.time())}"
-    build_dir.mkdir(parents=True, exist_ok=True)
-
-    index_path = build_dir / "index.faiss"
-    ids_path = build_dir / "ids.npy"
-    meta_path = build_dir / "meta.json"
-
-    log.info("[FAISS] Building from db=%s into %s", db_path, build_dir)
+    log.info("[FAISS] Building from db=%s", db_path)
 
     conn = read_only_connect(str(db_path))
     conn.execute("BEGIN")
     cur = conn.cursor()
-
     cur.execute("""
         SELECT
+            COUNT(*) AS n,
             MIN(e.dims) AS dims,
-            COUNT(*) AS n
-        FROM embeddings e
-        JOIN chunks c ON c.chunk_id = e.chunk_id
+            MAX(e.dims) AS max_dims,
+
+            COUNT(*) FILTER (
+                WHERE e.chunk_id IS NULL
+            ) AS missing,
+
+            COUNT(*) FILTER (
+                WHERE e.chunk_id IS NOT NULL
+                AND (
+                    typeof(e.dims) != 'integer'
+                    OR e.dims <= 0
+                    OR typeof(e.vector) != 'blob'
+                    OR length(e.vector) != 4 * e.dims
+                )
+            ) AS invalid
+
+        FROM chunks c
         JOIN docs d ON d.doc_id = c.doc_id
+        LEFT JOIN embeddings e ON e.chunk_id = c.chunk_id
+
         WHERE c.is_active = 1
         AND COALESCE(d.status, 1) = 1
     """)
 
     row = cur.fetchone()
-
-    if not row["n"]:
-        raise RuntimeError("[FAISS] No active embeddings found")
+    if (not row["n"] or row["missing"] or row["invalid"] or row["dims"] != row["max_dims"]):
+        conn.close()
+        raise RuntimeError(f"[FAISS] Incomplete or inconsistent corpus: {dict(row)}")
 
     nrows = int(row["n"])
     d = int(row["dims"])
@@ -302,49 +314,66 @@ def build_faiss_from_sqlite(cfg: dict, *, batch: int = 5000, add_batch: int = 20
         index.nprobe = min(index.nlist, max(1, int(faiss_cfg.get("nprobe", 16))))
         index.make_direct_map()
     
-    faiss.write_index(index, str(index_path))
-    log.info("[FAISS] Index written at %s", str(index_path))
-    if index.ntotal == 0:
-        raise RuntimeError("[FAISS] Empty index")
+    with TemporaryDirectory(prefix="tmp_build_", dir=faiss_root) as tmp:
+        build_dir = Path(tmp)
+        index_path = build_dir / "index.faiss"
+        ids_path = build_dir / "ids.npy"
+        meta_path = build_dir / "meta.json"    
+        faiss.write_index(index, str(index_path))
+        log.info("[FAISS] Index written at %s", str(index_path))
+        if index.ntotal == 0:
+            raise RuntimeError("[FAISS] Empty index")
 
-    if index.ntotal != len(ids):
-        raise RuntimeError(f"[FAISS] Index/ID count mismatch: {index.ntotal} != {len(ids)}")
+        if index.ntotal != len(ids):
+            raise RuntimeError(f"[FAISS] Index/ID count mismatch: {index.ntotal} != {len(ids)}")
 
-    if len(ids) != len(set(ids)):
-        raise RuntimeError("[FAISS] Duplicate chunk IDs detected")
+        if len(ids) != len(set(ids)):
+            raise RuntimeError("[FAISS] Duplicate chunk IDs detected")
 
-    log.info("[FAISS] Index integrity PASSED: %d vectors", index.ntotal)
-    np.save(str(ids_path), np.asarray(ids, dtype=np.int64))
-    log.info("[FAISS] Index ids written at %s", str(ids_path))
-    meta = {
-        "stored_type": type(index).__name__,
-        "faiss_version": faiss.__version__,
-        "sq_type": (sq_type if index_mode in {"ivf_sq", "ivf_sqfp16"} else None),
-        "nlist": getattr(index, "nlist", None),
-        "nprobe": getattr(index, "nprobe", None),
-        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "dims": d,
-        "count": int(index.ntotal),
-        "metric": metric_name,
-        "faiss_index": index_mode,
-        "normalized": normalize,
-        "db_path": str(db_path),
-        "cagra_build_algo": (algo if index_mode == "cagra" else None),
-        "cagra_graph_degree": (cc.graph_degree if index_mode == "cagra" else None),
-        "build_device": (f"cuda:{cc.device}" if index_mode == "cagra" else "cpu"),
-        "search_device": "cpu",
-        "embedding_backend": cfg.get("runtime", {}).get("embedding_provider", "unknown"),
-        "embedding_model": embedding_model_name(cfg),
-    }
-    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    log.info("[FAISS] JSON written at %s", str(meta_path))
-    if index.ntotal > 0:
-        pick = min(123, index.ntotal - 1)
-        q = np.zeros((1, d), dtype=np.float32)
-        index.reconstruct(pick, q[0])
-        D, I = index.search(q, 5)
-        log.info("[FAISS] self-test pick=%d top=%d score=%.4f", pick, int(I[0,0]), float(D[0,0]))
+        log.info("[FAISS] Index integrity PASSED: %d vectors", index.ntotal)
+        np.save(str(ids_path), np.asarray(ids, dtype=np.int64))
+        log.info("[FAISS] Index ids written at %s", str(ids_path))
+        meta = {
+            "stored_type": type(index).__name__,
+            "faiss_version": faiss.__version__,
+            "sq_type": (sq_type if index_mode in {"ivf_sq", "ivf_sqfp16"} else None),
+            "nlist": getattr(index, "nlist", None),
+            "nprobe": getattr(index, "nprobe", None),
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "dims": d,
+            "count": int(index.ntotal),
+            "metric": metric_name,
+            "faiss_index": index_mode,
+            "normalized": normalize,
+            "db_path": str(db_path),
+            "cagra_build_algo": (algo if index_mode == "cagra" else None),
+            "cagra_graph_degree": (cc.graph_degree if index_mode == "cagra" else None),
+            "build_device": (f"cuda:{cc.device}" if index_mode == "cagra" else "cpu"),
+            "search_device": "cpu",
+            "embedding_backend": cfg.get("runtime", {}).get("embedding_provider", "unknown"),
+            "embedding_model": embedding_model_name(cfg),
+        }
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        log.info("[FAISS] JSON written at %s", str(meta_path))
+        if index.ntotal > 0:
+            pick = min(123, index.ntotal - 1)
+            q = np.zeros((1, d), dtype=np.float32)
+            index.reconstruct(pick, q[0])
+            D, I = index.search(q, 5)
+            log.info("[FAISS] self-test pick=%d top=%d score=%.4f", pick, int(I[0,0]), float(D[0,0]))
 
-    atomic_promote(build_dir, current_dir)
+        if (index.ntotal != nrows or index.d != d or index.metric_type != metric_type):
+            raise RuntimeError("[FAISS] Index count, dimension or metric mismatch")
+
+        # Release the in-memory build before loading the audit copy.
+        del index, ids
+        log.info("[FAISS] Auditing staged index")
+        report = audit_faiss_against_sqlite(cfg, index_dir=str(build_dir), sample_self_test=0,)
+        if report.failures:
+            raise RuntimeError(f"[FAISS] Staged index rejected: {report.failures[:5]}")
+
+        log.info("[FAISS] Staged index audit passed vectors=%d dims=%d", report.index_total, report.dims,)
+        atomic_promote(build_dir, current_dir)
+        
     log.info("[FAISS] promoted -> %s", current_dir)
     return current_dir

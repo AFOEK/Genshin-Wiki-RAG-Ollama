@@ -3,12 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 import json
 import logging
-import sqlite3
+import shutil
 import time
 
 import numpy as np
 
 from turbovec import IdMapIndex
+from tempfile import TemporaryDirectory
+from core.db import read_only_connect
 
 from core.paths import resolve_db_path, resolve_turbovec_dir
 
@@ -35,7 +37,6 @@ def normalize_model_name(x) -> str:
 
 def normalize_vector_batch(vectors: np.ndarray) -> np.ndarray:
     vectors = np.asarray(vectors, dtype=np.float32)
-
     if vectors.ndim == 1:
         vectors = vectors.reshape(1, -1)
 
@@ -43,11 +44,13 @@ def normalize_vector_batch(vectors: np.ndarray) -> np.ndarray:
         raise ValueError(f"Expected a 2D vector batch, got shape={vectors.shape}")
 
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-    return np.ascontiguousarray(vectors / np.maximum(norms, 1.0e-12), dtype=np.float32)
+    if not np.isfinite(norms).all() or (norms <= 1.0e-12).any():
+        raise RuntimeError("[TURBOVEC] Invalid or zero vector in batch")
+
+    return np.ascontiguousarray(vectors / norms, dtype=np.float32)
 
 def embedding_model_from_cfg(cfg: dict, *, backend: str | None = None, source: str = "runtime") -> str:
     source = str(source or "runtime").strip().lower()
-
     runtime = cfg.get("runtime", {}) or {}
     provider = (backend or runtime.get("embedding_provider", "ollama")).strip().lower()
     if provider == "llama.cpp":
@@ -77,10 +80,13 @@ def build_turbovec_from_sqlite(cfg: dict, *, overwrite: bool = False, backend: s
     
     out_dir = resolve_turbovec_dir(cfg)
     current = out_dir / "current"
-    current.mkdir(parents=True, exist_ok=True)
+    previous = out_dir / "current.old"
+
+    if previous.exists() and not current.exists():
+        log.warning("[TURBOVEC] Recovering previous index")
+        previous.rename(current)
 
     index_path = current / "index.tvim"
-    meta_path = current / "meta.json"
     ids_path = current / "ids.npy"
 
     if index_path.exists() and not overwrite:
@@ -90,40 +96,43 @@ def build_turbovec_from_sqlite(cfg: dict, *, overwrite: bool = False, backend: s
     batch_size = int(tv_cfg.get("batch_size", 4096))
     calibration_size = max(batch_size, int(tv_cfg.get("calibration_size", 50000)))
 
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+    if batch_size <= 0:
+        raise ValueError("TurboVec batch_size must be positive")
+
+    conn = read_only_connect(str(db_path))
     try:
+        conn.execute("BEGIN")
         cur = conn.cursor()
-
         cur.execute("""
-            SELECT COUNT(*)
-            FROM embeddings e
-            JOIN chunks c ON c.chunk_id = e.chunk_id
+            SELECT
+                COUNT(*) AS total,
+                COUNT(e.chunk_id) AS embedded,
+                MIN(e.dims) AS dims,
+                MAX(e.dims) AS max_dims,
+                SUM(
+                    CASE WHEN
+                        typeof(e.dims) != 'integer'
+                        OR e.dims <= 0
+                        OR typeof(e.vector) != 'blob'
+                        OR length(e.vector) != 4 * e.dims
+                    THEN 1 ELSE 0 END
+                ) AS invalid
+            FROM chunks c
             JOIN docs d ON d.doc_id = c.doc_id
+            LEFT JOIN embeddings e ON e.chunk_id = c.chunk_id
             WHERE c.is_active = 1
             AND COALESCE(d.status, 1) = 1
         """)
-        total = int(cur.fetchone()[0] or 0)
 
-        if total == 0:
-            conn.close()
-            raise RuntimeError("No active embeddings found for TurboVec build")
-        
-        cur.execute("""
-            SELECT e.dims
-            FROM embeddings e
-            JOIN chunks c ON c.chunk_id = e.chunk_id
-            JOIN docs d ON d.doc_id = c.doc_id
-            WHERE c.is_active = 1
-            AND COALESCE(d.status, 1) = 1
-            LIMIT 1
-        """)
-        dims = int(cur.fetchone()["dims"])
+        row = cur.fetchone()
+        total = row["total"]
 
+        if (not total or total != row["embedded"] or row["invalid"] or row["dims"] != row["max_dims"]):
+            raise RuntimeError(f"[TURBOVEC] Invalid corpus: {dict(row)}")
+
+        dims = row["dims"]
         log.info("[TURBOVEC] Build starting total=%d, dims=%d, bit_width=%d, batch_size=%d", total, dims, bit_width, batch_size)
-
         index = IdMapIndex(dim=dims, bit_width=bit_width)
-
         cur.execute("""
             SELECT e.chunk_id, e.dims, e.vector
             FROM embeddings e
@@ -179,13 +188,10 @@ def build_turbovec_from_sqlite(cfg: dict, *, overwrite: bool = False, backend: s
     finally:
         conn.close()
         
-    index.write(str(index_path))
-    indexed_ids = np.concatenate(added_id_batches) if added_id_batches else np.empty(0, dtype=np.uint64)
+    indexed_ids = np.concatenate(added_id_batches)
 
-    if indexed_ids.size != added:
-        raise RuntimeError(f"TurboVec indexed ID count mismatch: added={added}, ids={indexed_ids.size}")
-
-    np.save(ids_path, indexed_ids)
+    if added != total or indexed_ids.size != total or len(index) != total:
+        raise RuntimeError(f"[TURBOVEC] Incomplete index: expected={total}, added={added}, ids={indexed_ids.size}, indexed={len(index)}")
 
     model_source = str(tv_cfg.get("model_source", "runtime"))
     embedding_model = embedding_model_from_cfg(cfg, backend=backend, source=model_source)
@@ -206,8 +212,39 @@ def build_turbovec_from_sqlite(cfg: dict, *, overwrite: bool = False, backend: s
         "db_path": str(db_path),
     }
 
-    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    with TemporaryDirectory(prefix="tmp_build_", dir=out_dir) as tmp:
+        build_dir = Path(tmp)
+        log.info("[TURBOVEC] Saving temporary index to %s", build_dir)
+        index.write(str(build_dir / "index.tvim"))
+        del index
+
+        np.save(build_dir / "ids.npy", indexed_ids)
+        meta_path = build_dir / "meta.json"
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8",)
+        if json.loads(meta_path.read_text(encoding="utf-8")) != meta:
+            raise RuntimeError("[TURBOVEC] Metadata verification failed")
+
+        log.info("[TURBOVEC] Verifying serialized index")
+        check = IdMapIndex.load(str(build_dir / "index.tvim"))
+        saved_ids = np.load(build_dir / "ids.npy", allow_pickle=False)
+
+        if (len(check) != total or check.dim != dims or check.bit_width != bit_width or not np.array_equal(saved_ids, indexed_ids) or any(int(cid) not in check for cid in saved_ids)):
+            raise RuntimeError("[TURBOVEC] Saved index verification failed")
+
+        del check
+        log.info("[TURBOVEC] Verification passed")
+        if current.exists():
+            if previous.exists():
+                shutil.rmtree(previous)
+
+            current.rename(previous)
+
+        try:
+            build_dir.rename(current)
+        except OSError:
+            if previous.exists() and not current.exists():
+                previous.rename(current)
+            raise
 
     log.info("[TURBOVEC] build done added=%d path=%s model=%s", added, index_path, embedding_model)
-
     return meta    
