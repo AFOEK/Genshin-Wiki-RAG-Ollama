@@ -18,10 +18,8 @@ from graph.utils_graph import entity_key
 
 log = logging.getLogger(__name__)
 
-splade_retriever_cache = {}
 splade_model_locks = {}
 splade_model_locks_guard = threading.Lock()
-_splade_retriever_cache_guard = threading.Lock()
 
 class FaissRetriever:
     def __init__(self, faiss_dir: Path, *, expected_model: str | None = None, mismatch_policy: str = "error"):
@@ -194,28 +192,15 @@ class TurboVecRetriever:
         return [(int(cid), float(score)) for cid, score in zip(ids, scores) if int(cid) >= 0]
     
 class SpladeRetriever:
-    def __new__(cls, index_dir: Path, *, model_name: str, device: str, max_length: int, max_active_dims: int | None, cache_folder: str | None = None, precision: str = "fp32"):
-        key = (str(index_dir.resolve()), model_name, device, max_length, max_active_dims, cache_folder)
-        with _splade_retriever_cache_guard:
-            instance = splade_retriever_cache.get(key)
-            if instance is None:
-                instance = super().__new__(cls)
-                instance._initialized = False
-                splade_retriever_cache[key] = instance
-            return instance
-
     def __init__(self, index_dir: Path, *, model_name: str, device: str, max_length: int, max_active_dims: int | None, cache_folder: str | None = None, precision: str = "fp32"):
-        if self._initialized:
-            return
-
         current = index_dir / "current"
         manifest_path = current / "manifest.json"
-
         if not manifest_path.exists():
             raise FileNotFoundError(f"SPLADE manifest missing: {manifest_path}")
 
         self.manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-
+        if self.manifest.get("completed") is not True:
+            raise RuntimeError("[SPLADE] Incomplete index")
         expected = {
             "model": model_name,
             "max_length": max_length,
@@ -224,29 +209,26 @@ class SpladeRetriever:
 
         for key, expected_value in expected.items():
             actual_value = self.manifest.get(key)
-
             if actual_value != expected_value:
                 raise RuntimeError(f"[SPLADE] configuration mismatch: {key}={actual_value!r}, expected={expected_value!r}")
 
-        model_key = (model_name, device, max_length, max_active_dims, cache_folder,)
+        model_key = (model_name, device, max_length, max_active_dims, cache_folder, precision)
         resolved_device = resolve_splade_device(device)
-        self.model = load_splade_model(model_name, device=resolved_device, max_length=max_length, max_active_dims=max_active_dims, cache_folder=cache_folder,)
+        self.model = load_splade_model(model_name, device=resolved_device, max_length=max_length, max_active_dims=max_active_dims, cache_folder=cache_folder, precision=precision)
         with splade_model_locks_guard:
             self.query_lock = splade_model_locks.setdefault(model_key, threading.Lock())
 
         self.max_active_dims = max_active_dims
         self.vocabulary_size = int(self.manifest["vocabulary_size"])
-
         shard_directories = sorted(path for path in current.glob("shard_*") if path.is_dir())
-
+        if len(shard_directories) != self.manifest["shard_count"]:
+            raise RuntimeError(f"[SPLADE] Shard count mismatch: expected={self.manifest['shard_count']} actual={len(shard_directories)}")
+        
         if not shard_directories:
             raise RuntimeError(f"[SPLADE] No SPLADE shards found under {current}")
 
         self.shards = [load_csc_shard(path) for path in shard_directories]
-
         log.info("[SPLADE] loaded shards=%d chunks=%d model=%s", len(self.shards), int(self.manifest["chunk_count"]), model_name,)
-
-        self._initialized = True
 
     def search(self, query: str, k: int,) -> list[tuple[int, float]]:
         if k <= 0:

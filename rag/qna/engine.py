@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import logging
 import re
+import json
+import sqlite3
+
 from pathlib import Path
+from neo4j.exceptions import DriverError, Neo4jError
 
 from core.embed import embed
-from core.paths import resolve_db_path, resolve_faiss_dir, resolve_storage_root, resolve_splade_dir
+from core.paths import resolve_db_path, resolve_faiss_dir, resolve_storage_root, resolve_splade_dir, resolve_turbovec_dir
 from core.hyde import generate_hyde_document
+
 from .utils import normalize_query_vec, is_broad_question, chunk_batch, rerank_chunks, dedupe_chunks, detect_intent, filter_by_intent_source, as_bool, get_kqm_news_fetch_version_baseline, prefer_entity_seed_chunks, expected_model_from_cfg, make_intent_fts5_query, get_bm25_weights, detect_build_subtypes, extract_lookup_entity, make_retrieval_cache_key, retrieval_result_from_cache, retrieval_result_to_cache, build_weighted_rrf_signal, build_grounded_answer_prompt, merge_context_preserving_seeds, trim_chunks_to_context_budget, normalized_phrase, extract_lookup_target, normalize_model_name, resolve_lookup_entity_from_chunks, normalize_title_key, extract_build_entity, extract_entity_terms, is_build_recommendation_question
 from .retrievers import FaissRetriever, SqliteEmbeddingRetriever, BM25Retriever, TurboVecRetriever, SpladeRetriever, Neo4jGraphRetriever
 from .retrieval_cache import RetrievalCache
@@ -41,6 +46,30 @@ HYBRID_FUSION_SPECS = {
     "hybrid_all": {"faiss", "turbovec", "bm25", "splade", "hyde", "graph"}
 }
 
+INDEX_FILES = {
+    "faiss": (
+        "current/meta.json",
+        "current/index.faiss",
+        "current/ids.npy",
+    ),
+    "turbovec": (
+        "current/meta.json",
+        "current/index.tvim",
+        "current/ids.npy",
+    ),
+    "splade": (
+        "current/manifest.json",
+    ),
+}
+
+def _load_index(kind, root, options, factory):
+    stamp = path_signature(root, INDEX_FILES[kind])
+    reader = RESOURCES.get((kind, str(root.resolve())), (stamp, options), factory,)
+    if stamp != path_signature(root, INDEX_FILES[kind]):
+        raise RuntimeError(f"[RESOURCE] {kind} changed during load")
+
+    return reader
+
 def get_retrieval_cache(cfg: dict) -> RetrievalCache | None:
     cache_cfg = cfg.get("retrieval_cache", {}) or {}
     if not as_bool(cache_cfg.get("enabled", False)):
@@ -72,11 +101,11 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
     metric_reranked_doc_ids=[]
     metric_context_doc_ids=[]
     tv_cfg = cfg.get("turbovec", {}) or {}
-    tv_raw = Path(str(tv_cfg.get("path", "data/turbovec")))
-    turbovec_dir = tv_raw if tv_raw.is_absolute() else db_path.parent.parent / tv_raw
+    turbovec_dir = resolve_turbovec_dir(cfg)
     neo4j_cfg = cfg.get("neo4j",{}) or {}
     graph_enabled = as_bool(neo4j_cfg.get("enabled",False))
-    graph_unavailable = False
+    failed_channels = {}
+    disabled_channels = set()
     runtime = cfg.get("runtime", {})
     provider = runtime.get("qa_provider", "ollama").strip().lower()
     log.info("[QNA] Use provider: %s", provider)
@@ -185,27 +214,23 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
         return ranked, signals
 
     def get_faiss_ret():
-        signature = (path_signature(faiss_dir, ("meta.json", "current/meta.json", "index.faiss", "current/index.faiss")), expected_faiss_model, faiss_mismatch_policy,)
-        resource_name = ("faiss", str(Path(faiss_dir).resolve()))
+        fcfg = cfg.get("faiss", {}) or {}
+        if not as_bool(fcfg.get("enabled", True)):
+            raise RuntimeError("FAISS is disabled")
+
+        ef = int(fcfg.get("hnsw_ef_search", 256))
+        probes = int(fcfg.get("nprobe", 64))
         def _build_faiss():
-            r = RESOURCES.get(
-                resource_name,
-                signature,
-                lambda: FaissRetriever(
-                    faiss_dir,
-                    expected_model=expected_faiss_model,
-                    mismatch_policy=faiss_mismatch_policy,
-                ))
-            
-            fcfg = cfg.get("faiss", {}) or {}
+            r = FaissRetriever(faiss_dir, expected_model=expected_faiss_model, mismatch_policy=faiss_mismatch_policy,)
             if hasattr(r.index, "hnsw"):
-                r.index.hnsw.efSearch = int(fcfg.get("hnsw_ef_search", 256))
+                r.index.hnsw.efSearch = ef
 
             if hasattr(r.index, "nprobe"):
-                r.index.nprobe = min(r.index.nlist, max(1, int(fcfg.get("nprobe", 64))))
+                r.index.nprobe = min(r.index.nlist, max(1, probes),)
+
             return r
 
-        return RESOURCES.get(resource_name, signature, _build_faiss)
+        return _load_index("faiss", faiss_dir, (expected_faiss_model, faiss_mismatch_policy, ef, probes,), _build_faiss,)
 
     def get_lambdamart_ranker():
         lcfg=cfg.get("lambdamart",{}) or {}
@@ -261,27 +286,11 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
         precision = str(splade_cfg.get("precision", "fp32")).strip().lower()
         max_length = int(splade_cfg.get("max_length", 256))
 
-        signature = (
-            path_signature(splade_dir, ("manifest.json", "current/manifest.json", "meta.json")),
-            model_name,
-            device,
-            precision,
-            max_length,
-            max_active_dims,
-            cache_folder,
+        return _load_index(
+            "splade",
+            splade_dir,
+            (model_name, device, precision, max_length, max_active_dims, cache_folder,), lambda: SpladeRetriever(splade_dir, model_name=model_name, device=device, max_length=max_length, max_active_dims=max_active_dims, cache_folder=cache_folder, precision=precision,),
         )
-
-        return RESOURCES.get(
-            ("splade", str(Path(splade_dir).resolve()), model_name),
-            signature,
-            lambda: SpladeRetriever(
-                splade_dir,
-                model_name=model_name,
-                device=device,
-                max_length=max_length,
-                max_active_dims=max_active_dims,
-                cache_folder=cache_folder,
-                precision=precision))
 
     def get_graph_ret():
         uri = str(neo4j_cfg.get("uri","neo4j://localhost:7687"))
@@ -347,17 +356,17 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
 
     def get_turbovec_ret():
         tv_cfg = cfg.get("turbovec", {}) or {}
-        expected_model = expected_model_from_cfg(cfg, backend=backend, source=str(tv_cfg.get("model_source", "runtime")))
-        mismatch_policy = str(tv_cfg.get("model_mismatch", "error"))
-        signature = (path_signature(turbovec_dir, ("meta.json", "current/meta.json", "index.tvim", "current/index.tvim")), expected_model, mismatch_policy)
+        if not as_bool(tv_cfg.get("enabled", True)):
+            raise RuntimeError("TurboVec is disabled")
 
-        return RESOURCES.get(
-            ("turbovec", str(Path(turbovec_dir).resolve())),
-            signature,
-            lambda: TurboVecRetriever(
-                turbovec_dir,
-                expected_model=expected_model,
-                mismatch_policy=mismatch_policy))
+        expected_model = expected_model_from_cfg(cfg, backend=backend, source=str(tv_cfg.get("model_source", "runtime")),)
+        mismatch_policy = str(tv_cfg.get("model_mismatch", "error"))
+        return _load_index(
+            "turbovec",
+            turbovec_dir,
+            (expected_model, mismatch_policy),
+            lambda: TurboVecRetriever(turbovec_dir, expected_model=expected_model, mismatch_policy=mismatch_policy,),
+        )
 
     def search_embedding_retriever(ret, k: int):
         q_vec = get_q_vec(ret)
@@ -366,21 +375,13 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
     def search_splade(k: int, query_text: str | None = None) -> list[tuple[int, float]]:
         return get_splade_ret().search((query_text or question).strip(), k)
 
-    def search_graph(k:int, query_text: str | None = None) -> list[tuple[int, float]]:
-        nonlocal graph_unavailable
+    def search_graph(k: int, query_text: str | None = None):
+        if not graph_enabled:
+            raise RuntimeError("Neo4j is disabled")
 
-        if not graph_enabled or graph_unavailable:
-            return []
-
-        effective_query=(query_text or question).strip()
-        graph_k=min(k, int(neo4j_cfg.get("candidate_k", 200)))
-
-        try:
-            return get_graph_ret().search(effective_query, graph_k)
-        except Exception as exc:
-            graph_unavailable=True
-            log.warning("[GRAPH] retrieval unavailable; continuing without Neo4j err=%s: %s", type(exc).__name__, exc)
-            return []
+        effective_query = (query_text or question).strip()
+        graph_k = min(k, int(neo4j_cfg.get("candidate_k", 200)),)
+        return get_graph_ret().search(effective_query, graph_k,)
     
     def search_hybrid_fusion_decomposed(name: str, k: int, *, force_hyde: bool = False, force_reason: str | None = None):
         decomp_cfg = cfg.get("query_decomposition", {}) or {}
@@ -449,84 +450,78 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
     
     def search_hybrid_fusion(name: str, k: int, query_text: str | None = None, *, force_hyde: bool = False, force_reason: str | None = None):
         nonlocal hyde_used_for_request, hyde_fallback_reason, hyde_error
-
         spec = HYBRID_FUSION_SPECS[name]
         effective_query = (query_text or question).strip()
-        channels: dict[str, list[tuple[int, float]]] = {}
-        weights: dict[str, float] = {}
 
+        channels = {}
+        weights = {}
+
+        partial = as_bool(retrieval_cfg.get("allow_partial_hybrid", True))
+        splade_cfg = cfg.get("splade", {}) or {}
+        def run(channel, weight, search, enabled=True):
+            if channel not in spec:
+                return
+
+            if channel in failed_channels:
+                return
+
+            if not enabled:
+                disabled_channels.add(channel)
+                return
+
+            try:
+                hits = search()
+            except (OSError, RuntimeError, json.JSONDecodeError, sqlite3.OperationalError, DriverError, Neo4jError,) as exc:
+                if not partial:
+                    raise
+
+                failed_channels[channel] = type(exc).__name__
+                log.warning("[FUSION] %s unavailable: %s", channel, exc,)
+                return
+
+            channels[channel] = hits
+            weights[channel] = float(weight)
+        
         faiss_ret = None
-        faiss_results: list[tuple[int, float]] = []
-        bm25_results = search_bm25(k, effective_query)
+        def dense():
+            nonlocal faiss_ret
+            ret = get_faiss_ret()
+            hits = ret.search(get_q_vec(ret, effective_query), k,)
+            faiss_ret = ret
+            return hits
 
-        channels["bm25"] = bm25_results
-        weights["bm25"] = float(retrieval_cfg.get("bm25_rrf_weight", 1.0))
-
-        if "faiss" in spec:
-            faiss_ret = get_faiss_ret()
-            faiss_results = faiss_ret.search(get_q_vec(faiss_ret, effective_query), k)
-            channels["faiss"] = faiss_results
-            weights["faiss"] = float(retrieval_cfg.get("faiss_rrf_weight", 1.0))
-
-        if "turbovec" in spec:
+        def turbo():
             tv_ret = get_turbovec_ret()
-
             if faiss_ret is not None:
-                faiss_model = normalize_model_name(faiss_ret.model)
-                tv_model = normalize_model_name(tv_ret.model)
+                a = normalize_model_name(faiss_ret.model)
+                b = normalize_model_name(tv_ret.model)
+                if (faiss_ret.dims != tv_ret.dims or (a and b and a != b)):
+                    raise RuntimeError("FAISS/TurboVec model or dimension mismatch")
 
-                if faiss_ret.dims != tv_ret.dims:
-                    raise RuntimeError(f"FAISS/TurboVec dimension mismatch: faiss={faiss_ret.dims} turbovec={tv_ret.dims}")
+            tv_k = min(k, int(tv_cfg.get("candidate_k", k)),)
+            return tv_ret.search(get_q_vec(tv_ret, effective_query), tv_k,)
 
-                if faiss_model and tv_model and faiss_model != tv_model:
-                    raise RuntimeError(f"FAISS/TurboVec model mismatch: faiss={faiss_ret.model!r} turbovec={tv_ret.model!r}")
-
-            tv_k = min(k, int(tv_cfg.get("candidate_k", k)))
-            tv_results = tv_ret.search(get_q_vec(tv_ret, effective_query), tv_k)
-            channels["turbovec"] = tv_results
-            default_tv_weight = 0.5 if "faiss" in spec else 1.0
-            weights["turbovec"] = float(tv_cfg.get("rrf_weight", default_tv_weight))
-
-        if "splade" in spec:
-            splade_cfg = cfg.get("splade", {}) or {}
-            splade_k = min(k, int(splade_cfg.get("candidate_k", 300)))
-            channels["splade"] = search_splade(splade_k, effective_query)
-            weights["splade"] = float(splade_cfg.get("rrf_weight", 0.75))
-
-        if "graph" in spec:
-            graph_k=min(k, int(neo4j_cfg.get("candidate_k", 200)))
-            graph_results = search_graph(graph_k, effective_query)
-            channels["graph"] = graph_results
-            weights["graph"] = float(neo4j_cfg.get("rrf_weight", 0.70))
-
+        run("bm25", retrieval_cfg.get("bm25_rrf_weight", 1.0), lambda: search_bm25(k, effective_query),)
+        run("faiss", retrieval_cfg.get("faiss_rrf_weight", 1.0), dense, as_bool((cfg.get("faiss") or {}).get("enabled", True)),)
+        run("turbovec", tv_cfg.get("rrf_weight", 0.5 if "faiss" in spec else 1.0,), turbo, as_bool(tv_cfg.get("enabled", True)),)
+        run("splade", splade_cfg.get("rrf_weight", 0.75), lambda: search_splade(min(k, int(splade_cfg.get("candidate_k", 300))), effective_query,), as_bool(splade_cfg.get("enabled", False)),)
+        run("graph", neo4j_cfg.get("rrf_weight", 0.70), lambda: search_graph(k, effective_query), graph_enabled,)
         if "hyde" in spec and effective_query == question:
-            if faiss_ret is None:
-                raise RuntimeError("HyDE fusion requires FAISS")
-
-            if force_hyde and hyde_enabled:
-                use_hyde = True
-                reason = force_reason or "forced_fallback"
+            if not hyde_enabled or hyde_mode in {"off", "disabled", "never"}:
+                disabled_channels.add("hyde")
+            elif faiss_ret is None:
+                hyde_fallback_reason = "faiss_unavailable"
             else:
-                use_hyde, reason = should_trigger_hyde(faiss_results, bm25_results)
+                use, reason = should_trigger_hyde(channels["faiss"], channels.get("bm25", []),)
+                if use or force_hyde:
+                    hyde_fallback_reason = force_reason or reason
+                    run("hyde", hyde_cfg.get("rrf_weight", 0.75), lambda: search_hyde(k),)
+                    hyde_error = failed_channels.get("hyde")
+                    hyde_used_for_request = bool(channels.get("hyde"))
 
-            hyde_results: list[tuple[int, float]] = []
-
-            if use_hyde:
-                try:
-                    hyde_results = search_hyde(k)
-                    hyde_used_for_request = bool(hyde_results)
-                    hyde_fallback_reason = reason
-                except Exception as exc:
-                    hyde_error = f"{type(exc).__name__}: {exc}"
-                    hyde_fallback_reason = f"{reason};hyde_failed"
-                    log.warning("[HYDE] generation/search failed; continuing without HyDE: %s", hyde_error)
-            elif hyde_fallback_reason is None:
-                hyde_fallback_reason = reason
-
-            channels["hyde"] = hyde_results
-            weights["hyde"] = float(hyde_cfg.get("rrf_weight", 0.75))
-            log.info("[HYDE] mode=%s used=%s reason=%s candidates=%d", hyde_mode, bool(hyde_results), reason, len(hyde_results))
-
+        if not channels:
+            raise RuntimeError(f"No working channels for {name}: {failed_channels}")
+            
         signals = build_weighted_rrf_signal(channels, weights=weights, rrf_k=rrf_k, rrf_scale=float(retrieval_cfg.get("rrf_scale", 10.0)))
         results = sorted(((cid, signal["rrf_score"]) for cid, signal in signals.items()), key=lambda item: item[1], reverse=True)
         counts = " ".join(f"{channel}={len(values)}" for channel, values in channels.items())
@@ -898,6 +893,8 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
                 "metric_candidate_doc_ids": metric_candidate_doc_ids,
                 "metric_reranked_doc_ids": metric_reranked_doc_ids,
                 "metric_context_doc_ids": metric_context_doc_ids,
+                "failed_channels": dict(failed_channels),
+                "disabled_channels": sorted(disabled_channels),
             },
         )
 
@@ -1129,48 +1126,55 @@ def extract_possessive_entity(question: str) -> str | None:
 
 def retrieve_question_context(cfg: dict, question: str, *, retriever_name: str = "hybrid", direct_top_k: int = 12, broad_top_k: int = 60, backend: str | None = None) -> RetrievalResult:
     intent = detect_intent(question)
-    build_subtypes = detect_build_subtypes(question) if intent == "build" else set()
+    build_subtypes = (detect_build_subtypes(question) if intent == "build" else set())
     cache = get_retrieval_cache(cfg)
-
     if cache is None:
-        return retrieve_question_context_uncached(cfg, question, retriever_name=retriever_name, direct_top_k=direct_top_k, broad_top_k=broad_top_k, backend=backend)
+        return retrieve_question_context_uncached(
+            cfg,
+            question,
+            retriever_name=retriever_name,
+            direct_top_k=direct_top_k,
+            broad_top_k=broad_top_k,
+            backend=backend,
+        )
 
     db_path = resolve_db_path(cfg)
-    cache_cfg = cfg.get("retrieval_cache", {}) or {}
-    expansion_cfg = (cfg.get("query_expansion", {}) or {})
-    expansion_signature = {
-        "enabled": as_bool(expansion_cfg.get("enabled", False)),
-        "model": str(expansion_cfg.get("model", "")),
-        "max_expansions": int(expansion_cfg.get("max_expansions", 2)),
-        "original_weight": float(expansion_cfg.get("original_weight", 1.0)),
-        "expansion_weight": float(expansion_cfg.get("expansion_weight", 0.70)),
-        "rrf_k": int(expansion_cfg.get("rrf_k", 60)),
+    name = retriever_name.strip().lower()
+    spec = HYBRID_FUSION_SPECS.get(name, {name})
+    roots = {
+        "faiss": resolve_faiss_dir,
+        "turbovec": resolve_turbovec_dir,
+        "splade": resolve_splade_dir,
     }
-    cache_version = int(cache_cfg.get("version", 1))
-    cache_key = make_retrieval_cache_key(
-        question=question,
-        retriever_name=retriever_name,
-        backend=backend,
-        direct_top_k=direct_top_k,
-        intent=f"{intent}:v{cache_version}",
-        subtypes=build_subtypes,
-        db_path=db_path,
-        index_meta={
-            "query_expansion": expansion_signature,
-            "faiss": cfg.get("faiss", {}),
-            "faiss_files": path_signature(resolve_faiss_dir(cfg), ("current/meta.json", "current/index.faiss", "current/ids.npy")),
-        },
-    )
+    paths = {k: roots[k](cfg) for k in spec if k in roots}
+    def key():
+        meta = {
+            "cfg": json.dumps(cfg, sort_keys=True, default=str,),
+            "broad_top_k": broad_top_k,
+            "db": path_signature(db_path.parent, (db_path.name, db_path.name + "-wal",),),
+            "files": {k: path_signature(path, INDEX_FILES[k]) for k, path in paths.items()},
+        }
+        return make_retrieval_cache_key(
+            question=question,
+            retriever_name=name,
+            backend=backend,
+            direct_top_k=direct_top_k,
+            intent=intent,
+            subtypes=build_subtypes,
+            db_path=db_path,
+            index_meta=meta,
+        )
 
+    cache_key = key()
     cached = cache.get(cache_key)
-    if cached is not None:
-        log.info("[RETRIEVAL_CACHE] hit key=%s question=%r", cache_key[:12], question)
+    if cached is not None and key() == cache_key:
+        log.info("[RETRIEVAL_CACHE] hit key=%s", cache_key[:12],)
         return retrieval_result_from_cache(cached)
 
-    log.info("[RETRIEVAL_CACHE] miss key=%s question=%r", cache_key[:12], question)
-    result = retrieve_question_context_uncached(cfg, question, retriever_name=retriever_name, direct_top_k=direct_top_k, broad_top_k=broad_top_k, backend=backend)
-    cache.set(cache_key, retrieval_result_to_cache(result))
-    log.info("[RETRIEVAL_CACHE] stored key=%s chunks=%d context_chars=%d", cache_key[:12], len(result.selected_chunks), len(result.context))
+    result = retrieve_question_context_uncached(cfg, question, retriever_name=name, direct_top_k=direct_top_k, broad_top_k=broad_top_k, backend=backend,)
+    if (not result.diagnostics.get("failed_channels") and key() == cache_key):
+        cache.set(cache_key, retrieval_result_to_cache(result),)
+
     return result
 
 def answer_question(cfg: dict,question: str,*,retriever_name: str="hybrid",direct_top_k: int=12,broad_top_k: int=60,summarize_batch_size: int=8,backend: str|None=None) -> str:

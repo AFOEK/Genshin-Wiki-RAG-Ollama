@@ -5,7 +5,6 @@ import sqlite3
 import re
 import json
 import hashlib
-import yaml
 import sys
 from pathlib import Path
 
@@ -1630,7 +1629,7 @@ def retrieval_result_from_cache(payload: dict) -> RetrievalResult:
         candidate_chunks=list(payload.get("candidate_chunks", [])),
         selected_chunks=list(payload.get("selected_chunks", [])),
         context=str(payload.get("context", "")),
-        retrieval_signals=dict(payload.get("retrieval_signals", {})),
+        retrieval_signals={int(k): v for k, v in payload.get("retrieval_signals", {}).items()},
         baseline_label=payload.get("baseline_label"),
         baseline_ord=payload.get("baseline_ord"),
         strict_fts_query=payload.get("strict_fts_query"),

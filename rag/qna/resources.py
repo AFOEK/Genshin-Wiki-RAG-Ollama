@@ -43,7 +43,7 @@ def path_signature(path: str | Path, marker_files: tuple[str, ...] = ()) -> tupl
     for target in targets:
         try:
             stat = target.stat()
-            stamps.append((str(target), stat.st_mtime_ns, stat.st_size))
+            stamps.append((str(target), stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size,))
         except FileNotFoundError:
             stamps.append((str(target), None, None))
 
@@ -68,12 +68,9 @@ class ResourceManager:
     def get(self, name: Hashable, signature: Hashable, factory: Callable[[], Any]) -> Any:
         slot = self._get_slot(name)
 
-        if (slot.value is not None and slot.signature == signature):
-            log.debug("[RESOURCE] reuse name=%r", name)
-            return slot.value
-
         with slot.lock:
-            if (slot.value is not None and slot.signature == signature):
+            if slot.value is not None and slot.signature == signature:
+                log.debug("[RESOURCE] reuse name=%r", name)
                 return slot.value
 
             if slot.value is not None:
@@ -97,7 +94,7 @@ class ResourceManager:
 
         try:
             stat = path.stat()
-            signature = (stat.st_mtime_ns, stat.st_size)
+            signature = (stat.st_dev, stat.st_ino)
         except FileNotFoundError:
             signature = (None, None)
 
