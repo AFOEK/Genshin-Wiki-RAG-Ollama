@@ -222,6 +222,7 @@ def embed_worker(embed_fn: Callable, embed_q: queue.Queue, res_q: queue.Queue, c
 
 def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_fn: Callable[[str], tuple[bytes, int]], cfg: dict, filters, tier_map: dict, weight_map: dict, embed_workers: int = 2, embed_queue_size: int = 200):
     log.info("[INGEST] start db_path=%s producers=%d embed_workers=%d",db_path, num_producers, embed_workers)
+    wiki_sources = {s["name"] for s in cfg["sources"] if s["kind"] == "fandom_api"}
     conn = connect(db_path)
     embed_q: queue.Queue = queue.Queue(maxsize=embed_queue_size)
     embed_res_q: queue.Queue = queue.Queue()
@@ -250,12 +251,12 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
             except queue.Empty:
                 break
             try:
-                if res.vec is not None and res.dims is not None:
-                    batch.append((res.chunk_id, res.dims, res.vec,))
+                if (res.vec is not None and res.dims is not None and res.dims > 0 and len(res.vec) == res.dims * 4):
+                    batch.append((res.chunk_id, res.dims, res.vec))
                     inserted_since_commit += 1
                 else:
                     failed += 1
-                    log.error("[INGEST] Missing vector chunk_id=%s", res.chunk_id,)
+                    log.error("[INGEST] Invalid embedding chunk_id=%s dims=%s bytes=%s", res.chunk_id, res.dims, len(res.vec) if res.vec is not None else None,)
 
                 pending_embeds -= 1
             finally:
@@ -297,7 +298,15 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
 
                 tier = tier_map.get(src, "primary")
                 weight = weight_map.get(src, 1.0)
-                chunks_to_embed = process_document(conn, embed_fn, cfg, src, url, title, text, tier=tier, weight=weight, do_embed=False, last_modified=last_modified, etag=etag) or []
+                chunks_to_embed = process_document(conn, embed_fn, cfg, src, url, title, text, tier=tier, weight=weight, do_embed=False, last_modified=last_modified, etag=etag,) or []
+                if src in wiki_sources:
+                    conn.execute(
+                        """
+                        UPDATE wiki_todo
+                        SET staged=1
+                        WHERE source=? AND url=?
+                        """, (src, url))
+
                 processed += 1
                 for chunk_id, chunk_text in chunks_to_embed:
                     if embed_q.full():
@@ -347,7 +356,6 @@ def ingest_consumer(num_producers: int, doc_q: queue.Queue, db_path: str, embed_
         except Exception:
             pass
 
-        log.info("[INGEST] DONE processed=%d skipped=%d failed=%d", processed, skipped, failed,)
-
+    log.info("[INGEST] DONE processed=%d skipped=%d failed=%d", processed, skipped, failed,)
     if failed:
         raise RuntimeError(f"[INGEST] {failed} document or embedding failures")

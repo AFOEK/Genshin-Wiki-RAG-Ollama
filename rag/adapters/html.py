@@ -3,15 +3,18 @@ import requests
 import logging
 import random
 import re
+import json
 import threading
 
-from urllib.parse import urlsplit, urlunsplit, parse_qs
-from collections import deque
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlsplit, urlunsplit, parse_qs, urljoin, urlparse
 from bs4 import BeautifulSoup
+from contextlib import closing
 from markdownify import markdownify as md
 from requests.exceptions import RequestException, Timeout, ConnectionError
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from core.db import connect
+from utils.codec import zstd_compress_text, zstd_decompress_text
 from utils.crawl import SharedRateLimiter, limited_get
 from utils.browser_fallback import BrowserFallback
 
@@ -311,18 +314,17 @@ def game8_response_problem(response:requests.Response,html:str) -> str | None:
         return f"blocking or challenge page: {marker!r}"
     return None
 
-def crawl_site(base_url: str, seeds: list[str], deny_url, allow_url=None, rate_limit_s: float=1.0, max_pages: int | None=2000, allowed_langs: str="EN",workers: int=5, request_semaphore=None, browser_fallback: BrowserFallback | None=None):
-    frontier=deque(normalize_url(url) for url in seeds)
-    known: set[str]=set(frontier)
-    seen: set[str]=set()
-    workers=max(1, int(workers))
+def crawl_site(base_url: str, seeds: list[str], deny_url, allow_url=None, rate_limit_s: float = 1.0, max_pages: int | None = 2000, allowed_langs: str = "EN", workers: int = 5, request_semaphore=None, browser_fallback: BrowserFallback | None = None, *, db_path, source: str, plan: dict):
+    if max_pages is not None and max_pages < 1:
+        raise ValueError("max_pages must be positive or null")
+
+    workers = max(1, int(workers))
     game8_source=is_game8_url(base_url)
     request_delay_s=max(rate_limit_s, 1.5) if game8_source else max(0.0, rate_limit_s)
     max_retries=4 if game8_source else 10
     rate_limiter=SharedRateLimiter(request_delay_s)
     thread_local=threading.local()
     browser_mode=threading.Event()
-    browser_switch_lock=threading.Lock()
     clearance_coordinator_lock = threading.Lock()
     clearance_complete = threading.Event()
     submitted=0
@@ -425,160 +427,174 @@ def crawl_site(base_url: str, seeds: list[str], deny_url, allow_url=None, rate_l
 
         return None,"retry loop exhausted"
 
-    def enqueue(link: str) -> bool:
-        link=normalize_url(link)
-        if link in known or link in seen:
-            return False
-        if not same_site(link,base_url):
-            return False
-        if deny_url and deny_url.search(link):
-            return False
-        if allow_url and not allow_url.search(link):
-            if not (game8_source and is_game8_discovery_url(link)):
-                return False
-        if not allow_lang(link,allowed_langs):
-            return False
-        if urlsplit(link).path.lower().endswith(SKIP_EXT):
-            return False
-        known.add(link)
-        frontier.append(link)
-        return True
+    def allowed(url: str) -> bool:
+        return (
+            urlsplit(url).scheme in ("http", "https")
+            and same_site(url, base_url)
+            and not (deny_url and deny_url.search(url))
+            and (not allow_url or allow_url.search(url) or (game8_source and is_game8_discovery_url(url)))
+            and allow_lang(url, allowed_langs)
+            and not urlsplit(url).path.lower().endswith(SKIP_EXT))
+        
+    def enqueue(urls) -> None:
+        db.executemany(
+            """
+            INSERT OR IGNORE INTO html_queue(source, url)
+            VALUES (?, ?)
+            """,
+            ((source, url) for url in urls if allowed(url)),
+        )
 
-    def enqueue_game8_articles(html: str,page_url: str) -> int:
-        added=0
-        for link in extract_links(html,page_url):
-            link=normalize_url(link)
-            if is_game8_article(link) and enqueue(link):
-                added+=1
-        return added
+    def save(url: str, state: str, error: str | None = None, links=(), item=None,) -> None:
+        payload = (zstd_compress_text(json.dumps(item, ensure_ascii=False)) if item is not None else None)
 
-    def submit_available(pool,pending: dict) -> None:
-        nonlocal submitted
-        while frontier and len(pending)<workers and (max_pages is None or submitted<max_pages):
-            requested_url=normalize_url(frontier.popleft())
-            if requested_url in seen:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            enqueue(links)
+            db.execute(
+                """
+                UPDATE html_queue
+                SET state=?, error=?, payload=?
+                WHERE source=? AND url=?
+                """,
+                (state, error, payload, source, url),
+            )
+
+    with closing(connect(str(db_path))) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            unfinished = db.execute(
+                """
+                SELECT 1
+                FROM html_queue
+                WHERE source=?
+                AND state IN ('pending', 'retry', 'ready')
+                LIMIT 1
+                """,
+                (source,)).fetchone()
+
+            if not unfinished:
+                log.info("[HTML] Starting fresh crawl source=%s", source,)
+                db.execute("DELETE FROM html_queue WHERE source=?", (source,))
+            else:
+                log.info("[HTML] Resuming previous crawl source=%s", source,)
+
+            db.execute(
+                """
+                UPDATE html_queue
+                SET state='pending'
+                WHERE source=? AND state='retry'
+                """, (source,))
+            enqueue(normalize_url(u) for u in seeds)
+
+        # Replay previously downloaded documents.
+        last = 0
+
+        while True:
+            row = db.execute(
+                """
+                SELECT rowid, url, payload
+                FROM html_queue
+                WHERE source=?
+                AND state='ready'
+                AND rowid>?
+                ORDER BY rowid
+                LIMIT 1
+                """, (source, last)).fetchone()
+
+            if row is None:
+                break
+
+            last, url, payload = row
+            item = tuple(json.loads(zstd_decompress_text(payload)))
+            if not allowed(url) or not allowed(item[0]):
+                save(url, "done", "filtered during replay")
                 continue
-            if not same_site(requested_url,base_url):
-                seen.add(requested_url)
-                continue
-            if deny_url and deny_url.search(requested_url):
-                log.warning("[HTML] Skip denied URL: %s",requested_url)
-                seen.add(requested_url)
-                continue
-            if allow_url and not allow_url.search(requested_url):
-                if not (game8_source and is_game8_discovery_url(requested_url)):
-                    log.info("[HTML] Skip URL outside allow list: %s",requested_url)
-                    seen.add(requested_url)
-                    continue
-            if not allow_lang(requested_url,allowed_langs) or urlsplit(requested_url).path.lower().endswith(SKIP_EXT):
-                seen.add(requested_url)
-                continue
-            future=pool.submit(fetch_one,requested_url)
-            pending[future]=requested_url
-            submitted+=1
 
-    log.info("[HTML] crawl start base=%s workers=%d rate_limit_s=%.2f max_pages=%s",base_url,workers,request_delay_s,max_pages)
+            yield item
 
-    with ThreadPoolExecutor(max_workers=workers,thread_name_prefix="crawl") as pool:
-        pending={}
-        submit_available(pool,pending)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="crawl",) as pool:
+            while max_pages is None or submitted < max_pages:
+                n = (workers if max_pages is None else min(workers, max_pages - submitted))
+                rows = db.execute(
+                    """
+                    SELECT url, failures
+                    FROM html_queue
+                    WHERE source=? AND state='pending'
+                    ORDER BY failures, rowid
+                    LIMIT ?
+                    """,
+                    (source, n)).fetchall()
 
-        while pending:
-            done, _=wait(tuple(pending), return_when=FIRST_COMPLETED)
+                if not rows:
+                    break
 
-            for future in done:
-                requested_url=pending.pop(future)
-                try:
-                    response, fetch_error=future.result()
-                except Exception as exc:
-                    response, fetch_error=None,f"{type(exc).__name__}: {exc}"
-
-                if response is None:
-                    log.warning("[HTML] Giving up url=%s reason=%s", requested_url, fetch_error)
-                    seen.add(requested_url)
-                    continue
-
-                final_url=normalize_url(response.url)
-
-                if game8_source and response.status_code==403:
-                    log.warning("[GAME8] HTTP 403 blocked url=%s", requested_url)
-                    seen.add(requested_url)
-                    continue
-
-                if response.status_code>=400:
-                    log.warning("[HTML] HTTP %d requested=%s final=%s", response.status_code, requested_url,final_url)
-                    seen.add(requested_url)
-                    continue
-
-                if not same_site(final_url,base_url):
-                    log.warning("[HTML] Redirect outside approved site requested=%s final=%s", requested_url, final_url)
-                    seen.add(requested_url)
-                    continue
-
-                if allow_url and not allow_url.search(final_url):
-                    if not (game8_source and is_game8_discovery_url(final_url)):
-                        log.warning("[HTML] Redirect outside allow list requested=%s final=%s", requested_url, final_url)
-                        seen.add(requested_url)
+                pending = {}
+                for url, failures in rows:
+                    if not allowed(url):
+                        save(url, "done", "filtered")
                         continue
 
-                content_type=(response.headers.get("Content-Type") or "").lower()
-                if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
-                    log.info("[HTML] Skip non-HTML content-type=%s url=%s", content_type, final_url)
-                    seen.add(requested_url)
-                    continue
+                    future = pool.submit(fetch_one, url)
+                    pending[future] = (url, failures)
+                    submitted += 1
 
-                html=response.text
+                for future in as_completed(pending):
+                    url, failures = pending[future]
+                    response, error = future.result()
+                    status = (response.status_code if response is not None else 0)
+                    if (response is None or status >= 400 or is_cloudflare_challenge(response)):
+                        reason = error or f"HTTP {status} or challenge"
+                        state = ("failed" if failures >= 2 or status in (404, 410) else "retry")
+                        db.execute(
+                            """
+                            UPDATE html_queue
+                            SET state=?,
+                                failures=failures+1,
+                                error=?
+                            WHERE source=? AND url=?
+                            """,(state, reason, source, url))
 
-                if game8_source and is_game8_discovery_url(final_url):
-                    added=enqueue_game8_articles(html, final_url)
-                    seen.add(requested_url)
-                    seen.add(final_url)
-                    known.add(final_url)
-                    log.info("[GAME8] discovery processed url=%s article_links_added=%d", final_url, added)
-                    continue
+                        log.warning("[HTML] %s url=%s reason=%s", state, url, reason,)
+                        continue
 
-                if game8_source and not is_game8_article(final_url):
-                    log.info("[GAME8] skipping non-article url=%s", final_url)
-                    seen.add(requested_url)
-                    seen.add(final_url)
-                    known.add(final_url)
-                    continue
+                    final_url = normalize_url(response.url)
+                    mime = response.headers.get("Content-Type", "").lower()
 
-                text=html_to_text(html,final_url)
-                if not text.strip():
-                    log.warning("[HTML] Skipping empty extraction url=%s", final_url)
-                    seen.add(requested_url)
-                    seen.add(final_url)
-                    known.add(final_url)
-                    continue
+                    if not allowed(final_url) or not ("text/html" in mime or "application/xhtml+xml" in mime):
+                        save(url, "done", "filtered response")
+                        continue
 
-                title=final_url
-                try:
-                    soup=BeautifulSoup(html,"lxml")
-                    if soup.title and soup.title.string:
-                        title=soup.title.string.strip()
-                except Exception:
-                    log.exception("[HTML] Failed to extract title url=%s", final_url)
+                    html = response.text
+                    links = [u for u in extract_links(html, final_url) if not game8_source or is_game8_article(u)]
+                    # Game8 discovery pages provide article links.
+                    if game8_source and not is_game8_article(final_url):
+                        save(url, "done", links=links)
+                        continue
 
-                seen.add(requested_url)
-                seen.add(final_url)
-                known.add(final_url)
+                    text = html_to_text(html, final_url)
+                    if not text.strip():
+                        save(url, "failed", "empty or rejected extraction", links,)
+                        continue
 
-                if game8_source:
-                    added=enqueue_game8_articles(html,final_url)
-                    log.debug("[GAME8] article=%s discovered_articles=%d",final_url,added)
-                else:
-                    for link in extract_links(html,final_url):
-                        enqueue(link)
+                    tag = BeautifulSoup(html, "lxml").title
+                    title = (tag.get_text(strip=True) if tag else final_url)
+                    item = (final_url, title, text, response.headers.get("Last-Modified"), response.headers.get("ETag"))
+                    save(url, "ready", links=links, item=item,)
+                    yield item
 
-                last_modified=response.headers.get("Last-Modified")
-                etag=response.headers.get("ETag")
-                log.info("[HTML] accepted requested=%s final=%s chars=%d",requested_url,final_url,len(text))
-                yield final_url,title,text,last_modified,etag
+        plan["html"] = True
+        counts = dict(
+            db.execute(
+                """
+                SELECT state, COUNT(*)
+                FROM html_queue
+                WHERE source=?
+                GROUP BY state
+                """,
+                (source,)))
 
-            submit_available(pool,pending)
-
-    log.info("[HTML] crawl done base=%s submitted=%d seen=%d remaining=%d workers=%d",base_url,submitted,len(seen),len(frontier),workers)
+        log.info("[HTML] source=%s submitted=%d states=%s", source, submitted, counts,)
 
 def crawl_with_browser(*args, browser_fallback=None, **kwargs):
     try:

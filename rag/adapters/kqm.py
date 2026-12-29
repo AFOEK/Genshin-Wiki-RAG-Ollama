@@ -1,6 +1,11 @@
+import shutil
+import logging
+
 from pathlib import Path
-import shutil, logging
+from contextlib import closing
 from git import Repo, InvalidGitRepositoryError
+
+from core.db import connect
 
 log = logging.getLogger(__name__)
 
@@ -82,23 +87,37 @@ def load_kqm_tcl_docs(source_cfg: dict):
     repo_path = source_cfg["path"]
     skip_if_unchanged = bool(source_cfg.get("skip_if_unchanged", True))
     force_rescan = bool(source_cfg.get("force_rescan", False))
+    db_path = source_cfg["_db"]
+    plan = source_cfg["_plan"]
 
     changed, head = ensure_repo(repo_path, repo_url)
 
-    if skip_if_unchanged and not changed and not force_rescan:
-        log.info("[KQM] %s unchanged (%s). Skipping scan.", name, head[:7])
+    # Check the last successfully ingested Git revision.
+    with closing(connect(str(db_path))) as db:
+        row = db.execute(
+            """
+            SELECT completed
+            FROM crawl_state
+            WHERE source=?
+            """,
+            (name,)).fetchone()
+
+    # Skip only when SQLite has completed this revision.
+    if (skip_if_unchanged and not force_rescan and row and row[0] == head):
+        log.info("[KQM] %s already ingested (%s). Skipping scan.", name, head[:7],)
         return
 
-    log.info("[KQM] %s scanning markdown (head=%s)", name, head[:7])
-
+    log.info("[KQM] %s scanning markdown head=%s changed=%s", name, head[:7], changed,)
     for md_path in iter_markdown_files(repo_path):
         try:
-            text = md_path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            log.exception("[KQM] Failed to read %s, skipping", md_path)
-            continue
+            text = md_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            log.exception("[KQM] Failed to read %s", md_path)
+            raise
 
         title = md_path.stem
         rel = md_path.relative_to(repo_path).as_posix()
         url = f"kqm://{name}/{rel}"
         yield url, title, text, None, None
+
+    plan["revision"] = head

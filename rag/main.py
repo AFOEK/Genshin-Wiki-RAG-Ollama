@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from copy import deepcopy
 from pathlib import Path
 
-from core.db import connect, ensure_db
+from core.db import connect, ensure_db, finish_crawl
 from core.config import load_config, configure_runtime
 from core.embed import embed, normalize_backend_name
 from core.embedding_workspace import activate_hq_workspace
@@ -236,6 +236,7 @@ def main():
         if do_crawl:
             q = queue.Queue(maxsize=document_queue_size)
             producers = []
+            plans = {}
             tier_map = {}
             weight_map = {}
 
@@ -252,14 +253,22 @@ def main():
                 crawl_workers = max(1, int(s.get("crawl_workers", crawler_default_workers)))
 
                 if kind == "github":
-                    docs_iter = load_kqm_tcl_docs(s)
+                    plans[name] = {}
+                    s_resolved = {**s, "_db": db_path, "_plan": plans[name],}
+                    docs_iter = load_kqm_tcl_docs(s_resolved)
 
                 elif kind == "fandom_api":
                     raw_max = s.get("max_pages", 200)
                     max_pages = int(raw_max) if raw_max is not None else None
                     rate = float(s.get("rate_limit_s", 1.0))
-                    s_resolved = {**s, "state_file": str(db_path.parent / "fandom_last_run.txt")}
-                    docs_iter = load_fandom_docs(s_resolved, rate_limit_s=rate, max_pages=max_pages, workers=crawl_workers, request_semaphore=crawl_semaphore)
+                    plans[name] = {}
+                    s_resolved = {
+                        **s,
+                        "_db": db_path,
+                        "_plan": plans[name],
+                        "state_file": str(db_path.parent / "fandom_last_run.txt"),
+                    }
+                    docs_iter = load_fandom_docs(s_resolved, rate_limit_s=rate, max_pages=max_pages, workers=crawl_workers, request_semaphore=crawl_semaphore,)
                 
                 elif kind == "honey_html":
                     seeds=s.get("seeds", [])
@@ -277,8 +286,8 @@ def main():
 
                     if browser_cfg.get("enabled",False):
                         honey_browser=BrowserFallback(browser_path=browser_cfg.get("browser_path"), user_data_path=str(browser_cfg.get("user_data_path", "data/browser/honey",)), port=int(browser_cfg.get("port",9334)))
-                    docs_iter=crawl_with_browser(base_url, seeds, source_filters.deny_url, source_filters.allow_url, rate_limit_s=rate, max_pages=max_pages, workers=workers, request_semaphore=crawl_semaphore, browser_fallback=honey_browser)
-
+                        plans[name] = {}
+                        docs_iter = crawl_with_browser(base_url, seeds, source_filters.deny_url, source_filters.allow_url, rate_limit_s=rate, max_pages=max_pages, workers=workers, request_semaphore=crawl_semaphore, browser_fallback=honey_browser, db_path=db_path, source=name, plan=plans[name])
                 elif kind in {"game8_html", "genshingg_html"}:
                     seeds = s.get("seeds", [])
                     if not seeds:
@@ -293,7 +302,8 @@ def main():
                     for seed in seeds:
                         if not source_filters.url_allowed(seed):
                             raise RuntimeError(f"[CRAWLER_CONFIG] source={name} seed rejected by its own filters: {seed}")
-                    docs_iter=crawl_site(base_url, seeds, source_filters.deny_url, source_filters.allow_url, rate_limit_s=rate, max_pages=max_pages, allowed_langs="EN", workers=crawl_workers, request_semaphore=crawl_semaphore)
+                    plans[name] = {}
+                    docs_iter = crawl_site(base_url, seeds, source_filters.deny_url, source_filters.allow_url, rate_limit_s=rate, max_pages=max_pages, allowed_langs="EN", workers=crawl_workers, request_semaphore=crawl_semaphore, db_path=db_path, source=name, plan=plans[name],)
                 else:
                     log.warning(f"[WARN] Not implemented kind={kind}, skipping")
 
@@ -312,11 +322,13 @@ def main():
             cancel = threading.Event()
             with ThreadPoolExecutor(max_workers=len(producers), thread_name_prefix="source",) as pool:
                 try:
-                    futures = [pool.submit(producer, name, docs_iter, q, source_filters, cancel,) for name, docs_iter, source_filters in producers]
+                    futures = [pool.submit(producer, name, docs_iter, q, source_filters, cancel) for name, docs_iter, source_filters in producers]
                     ingest_consumer(len(producers), q, str(db_path), embed_fn, cfg, filters, tier_map, weight_map, embed_workers, embed_queue_size,)
                     for future in futures:
                         future.result()
-
+                    # Finalize checkpoints after successful ingestion.
+                    finish_crawl(db_path, plans)
+                    log.info("[CRAWLER] Crawl checkpoint transaction completed")
                 finally:
                     cancel.set()
 
@@ -328,7 +340,7 @@ def main():
                 log.info("[REPAIR] docs_no_active_chunks: found=%d repaired=%d | missing_embeddings: found=%d repaired=%d", rep["docs_no_active_chunks_found"], rep["docs_no_active_chunks_repaired"], rep["chunks_missing_embeddings_found"], rep["chunks_missing_embeddings_repaired"])
             except Exception:
                 log.exception("[REPAIR] Database repair failed")
-                rasie
+                raise
             finally:
                 try:
                     conn.close()

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from bs4 import BeautifulSoup
+from contextlib import closing
 from markdownify import markdownify as md
 from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -17,6 +18,7 @@ from requests.exceptions import RequestException, Timeout, ConnectionError
 from requests.structures import CaseInsensitiveDict
 
 from utils.crawl import SharedRateLimiter, limited_get
+from core.db import connect
 
 log = logging.getLogger(__name__)
 _RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -42,7 +44,6 @@ def record_requests_failure(reason: str) -> None:
         if _REQUEST_FAILURES >= 3:
             _USE_PYCURL = True
             log.warning("[WIKI] Switching globally to PycURL")
-
 
 class PycurlSession:
     def __init__(self):
@@ -102,9 +103,9 @@ def sleep_backoff(attempt: int, base: float = 1.0, cap: float = 60.0) -> None:
     delay *= (0.75 + random.random() * 0.6)
     time.sleep(delay)
 
-def iter_recently_changed_titles(api: str, session: requests.Session, *, start_iso: str, namespace: int=0, limit: int=200, rate_limiter: SharedRateLimiter | None=None, request_semaphore=None):
+def iter_recently_changed_titles(api: str, session: requests.Session, *, start_iso: str, end_iso: str | None = None, namespace: int=0, limit: int=200, rate_limiter: SharedRateLimiter | None=None, request_semaphore=None):
     cont=None
-    rcstart=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rcstart = end_iso or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     while True:
         params={
             "action":"query",
@@ -122,7 +123,7 @@ def iter_recently_changed_titles(api: str, session: requests.Session, *, start_i
 
         data = get_json_with_retry(session, api, params=params, timeout=60, max_retries=3, rate_limiter=rate_limiter, request_semaphore=request_semaphore)
         if not data:
-            raise RuntimeError("[WIKI] Recentchanges discovery failed; state not advanced")
+            raise RuntimeError("[WIKI] Recent changes discovery failed; state not advanced")
 
         rows = data.get("query", {}).get("recentchanges")
         if not isinstance(rows, list):
@@ -287,66 +288,134 @@ def load_fandom_docs(source_cfg: dict, rate_limit_s: float=1.0, max_pages: int |
     ns=int(source_cfg.get("namespace",0))
     discovery_session=make_fandom_session()
     state_path=Path(source_cfg.get("state_file", "data/fandom_last_run.txt"))
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    crawl_started_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    last_run=state_path.read_text(encoding="utf-8").strip() or None if state_path.exists() else None
-    incremental=bool(last_run)
-    workers=max(1,int(workers))
-    rate_limiter=SharedRateLimiter(rate_limit_s)
+    name = source_cfg["name"]
+    plan = source_cfg["_plan"]
 
-    if incremental:
-        raw_changes=iter_recently_changed_titles(api, discovery_session, start_iso=last_run, namespace=ns, rate_limiter=rate_limiter, request_semaphore=request_semaphore,)
-        changed_by_title={}
-        for title,ts in raw_changes:
-            changed_by_title.setdefault(title,ts)
+    rate_limiter = SharedRateLimiter(rate_limit_s)
+    workers = max(1, int(workers))
 
-        changes=list(changed_by_title.items())
-        log.info("[WIKI] incremental crawl since %s changed_titles=%d", last_run, len(changes),)
-    else:
-        changes=[(title,None) for title in list_allpages(api, namespace=ns, request_semaphore=request_semaphore, rate_limiter=rate_limiter)]
-        log.info("[WIKI] full crawl (no state_file) titles=%d", len(changes))
+    if max_pages is not None and max_pages < 1:
+        raise ValueError("max_pages must be positive or null")
 
-    partial=max_pages is not None and len(changes)>max_pages
-    targets=changes[:max_pages] if max_pages is not None else changes
-    thread_local=threading.local()
-    failed=0
+    with closing(connect(str(source_cfg["_db"]))) as db:
+        row = db.execute(
+            """
+            SELECT completed, pending
+            FROM crawl_state
+            WHERE source=?
+            """,
+            (name,)).fetchone()
+
+        last_run, pending = row if row else (None, None)
+        if not row and state_path.is_file() and db.execute(
+            """
+            SELECT 1 FROM docs
+            WHERE source=? AND status=1
+            LIMIT 1
+            """,
+            (name,)).fetchone():
+            last_run = (state_path.read_text(encoding="utf-8").strip() or None)
+
+        if pending is None:
+            pending = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            opts = {
+                "namespace": ns,
+                "rate_limiter": rate_limiter,
+                "request_semaphore": request_semaphore,
+            }
+            if last_run:
+                log.info("[WIKI] Incremental discovery since %s", last_run,)
+                changes = iter_recently_changed_titles(api, discovery_session, start_iso=last_run, end_iso=pending, **opts)
+                titles = list(dict.fromkeys(title for title, _ in changes))
+            else:
+                log.info("[WIKI] Full discovery")
+                titles = list(list_allpages(api, **opts))
+                if not titles:
+                    raise RuntimeError("[WIKI] Empty full wiki discovery")
+
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    """
+                    INSERT INTO crawl_state(
+                        source, completed, pending
+                    )
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(source) DO UPDATE SET
+                        pending=excluded.pending
+                    """,(name, last_run, pending),)
+
+                db.executemany(
+                    """
+                    INSERT OR IGNORE INTO wiki_todo(
+                        source, url, title
+                    )
+                    VALUES (?, ?, ?)
+                    """,
+                    ((name, f"{api}?title={quote(t)}", t) for t in titles),)
+            log.info("[WIKI] Discovery saved titles=%d", len(titles))
+        else:
+            log.info("[WIKI] Resuming interrupted crawl pending=%s", pending,)
+            # Recover pages that have already been ingested and embedded.
+        db.execute("""
+            DELETE FROM wiki_todo AS w
+            WHERE w.source=? AND w.staged=1
+            AND EXISTS (
+                SELECT 1 FROM docs d
+                WHERE d.url=w.url AND d.source=w.source AND d.status=1
+                AND EXISTS (
+                    SELECT 1 FROM chunks c
+                    WHERE c.doc_id=d.doc_id AND c.is_active=1
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM chunks c
+                    LEFT JOIN embeddings e USING(chunk_id)
+                    WHERE c.doc_id=d.doc_id AND c.is_active=1
+                    AND (
+                        e.dims IS NULL
+                        OR e.dims<=0
+                        OR e.vector IS NULL
+                        OR length(e.vector)!=4*e.dims
+                    )
+                )
+            )
+        """, (name,))
+
+        # Retrieve remaining pages.
+        targets = db.execute("""
+            SELECT title, url
+            FROM wiki_todo
+            WHERE source=?
+            ORDER BY rowid
+            LIMIT ?
+        """, (name, max_pages if max_pages is not None else -1)).fetchall()
+
+    # Database connection closes here.
+    thread_local = threading.local()
 
     def get_session() -> requests.Session:
-        session=getattr(thread_local, "session", None)
+        session = getattr(thread_local, "session", None)
         if session is None:
-            session=make_fandom_session()
-            thread_local.session=session
+            session = make_fandom_session()
+            thread_local.session = session
         return session
 
-    def fetch_one(title: str, change_ts: str | None):
-        html=fetch_page_html(get_session(), api, title, rate_limiter=rate_limiter, request_semaphore=request_semaphore)
-        if not html:
-            return None
-        text=fandom_html_to_text(html) or ""
-        url=f"{api}?title={quote(title)}"
-        return url,title,text,None,None
+    def fetch_one(title: str, url: str):
+        html = fetch_page_html(get_session(), api, title, rate_limiter=rate_limiter, request_semaphore=request_semaphore,)
+        text = fandom_html_to_text(html) if html else ""
+        if not text or not text.strip():
+            raise RuntimeError(f"[WIKI] Failed to fetch or parse {title}")
 
-    log.info("[WIKI] fetch workers=%d rate_limit_s=%.2f pages=%d", workers, rate_limit_s, len(targets))
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fandom") as pool:
-        futures={pool.submit(fetch_one,title,change_ts):title for title, change_ts in targets}
-        for future in as_completed(futures):
-            title=futures[future]
-            try:
-                item=future.result()
-            except Exception:
-                failed+=1
-                log.exception("[WIKI] worker failed title=%s", title)
-                continue
-            if item is None:
-                failed+=1
-                log.warning("[WIKI] Skipping page (fetch failed) title=%s", title)
-                continue
-            yield item
+        return url, title, text, None, None
 
-    count=len(targets)
-    if not partial and failed==0:
-        state_path.write_text(crawl_started_at, encoding="utf-8")
-        log.info("[WIKI] crawl state advanced to %s", crawl_started_at)
-    else:
-        log.warning("[WIKI] state NOT advanced partial=%s failed=%d count=%d", partial, failed,count)
-    log.info("[WIKI] done incremental=%s processed=%d failed=%d partial=%s workers=%d", incremental, count, failed, partial, workers)
+    log.info("[WIKI] fetch workers=%d rate_limit_s=%.2f pages=%d", workers, rate_limit_s, len(targets),)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fandom",) as pool:
+        for i in range(0, len(targets), workers * 2):
+            batch = targets[i:i + workers * 2]
+            futures = [pool.submit(fetch_one, title, url) for title, url in batch]
+            for future in as_completed(futures):
+                yield future.result()
+
+    # main.py will finalize this after successful ingestion.
+    plan["urls"] = [url for _, url in targets]
+    log.info("[WIKI] Fetch completed pages=%d, awaiting ingestion", len(targets),)

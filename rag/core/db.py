@@ -1,6 +1,7 @@
 import sqlite3
 import logging
 from pathlib import Path
+from contextlib import closing
 
 log = logging.getLogger(__name__)
 
@@ -36,6 +37,30 @@ CREATE TABLE IF NOT EXISTS docs (
     raw_zst BLOB,
     raw_len INTEGER,
     raw_zst_len INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS crawl_state (
+    source TEXT PRIMARY KEY,
+    completed TEXT,
+    pending TEXT
+);
+
+CREATE TABLE IF NOT EXISTS wiki_todo (
+    source TEXT NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    staged INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(source, url)
+);
+
+CREATE TABLE IF NOT EXISTS html_queue (
+    source TEXT NOT NULL,
+    url TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    failures INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    payload BLOB,
+    PRIMARY KEY (source, url)
 );
 
 CREATE TABLE IF NOT EXISTS chunks (
@@ -132,6 +157,8 @@ CREATE INDEX IF NOT EXISTS idx_fts_dirty_marked ON fts_dirty_docs(marked_at, doc
 CREATE INDEX IF NOT EXISTS idx_docs_version_ord ON docs(version_ord);
 CREATE INDEX IF NOT EXISTS idx_docs_source_version_ord ON docs(source, version_ord);
 CREATE INDEX IF NOT EXISTS idx_docs_published_at ON docs(published_at);
+CREATE INDEX IF NOT EXISTS html_queue_next ON html_queue(source, state, failures);
+CREATE INDEX IF NOT EXISTS html_queue_replay ON html_queue(source, state);
 
 CREATE VIEW IF NOT EXISTS v_docs_by_source AS
 SELECT
@@ -269,3 +296,42 @@ def connect(path: str) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys=ON;")
     log.info(f"[DB] Connected to sqlite db at {p}")
     return conn
+
+def finish_crawl(db_path, plans: dict) -> None:
+    with closing(connect(str(db_path))) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for source, plan in plans.items():
+            if "revision" in plan:
+                conn.execute(
+                """
+                INSERT INTO crawl_state(source, completed)
+                VALUES (?, ?)
+                ON CONFLICT(source) DO UPDATE 
+                SET completed=excluded.completed
+                """, (source, plan["revision"]))
+
+            elif "urls" in plan:
+                conn.executemany(
+                """
+                DELETE FROM wiki_todo
+                WHERE source=? AND url=?
+                """, ((source, url) for url in plan["urls"]))
+
+                conn.execute(
+                """
+                UPDATE crawl_state
+                SET completed=pending, pending=NULL
+                WHERE source=?
+                AND pending IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM wiki_todo WHERE source=?)
+                """, (source, source))
+
+            elif plan.get("html"):
+                conn.execute(
+                    """
+                    UPDATE html_queue
+                    SET state='done', payload=NULL
+                    WHERE source=? AND state='ready'
+                    """,
+                    (source,),
+                )

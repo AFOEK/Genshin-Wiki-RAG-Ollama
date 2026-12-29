@@ -102,10 +102,15 @@ def process_document(conn: sqlite3.Connection, embed_fn: EmbedFn, config: dict[s
                         SELECT COUNT(*)
                         FROM chunks c
                         LEFT JOIN embeddings e ON e.chunk_id = c.chunk_id
-                        WHERE c.doc_id=? AND c.is_active=1 AND e.chunk_id IS NULL
-                        """,
-                        (doc_id_existing,),
-                    )
+                        WHERE c.doc_id=? AND c.is_active=1
+                        AND (
+                            e.chunk_id IS NULL
+                            OR e.dims IS NULL
+                            OR e.dims <= 0
+                            OR e.vector IS NULL
+                            OR length(e.vector) != 4 * e.dims
+                        )
+                        """, (doc_id_existing,))
                     missing_emb = int(cur.fetchone()[0] or 0)
                     if missing_emb == 0:
                         cur.execute(
@@ -128,11 +133,16 @@ def process_document(conn: sqlite3.Connection, embed_fn: EmbedFn, config: dict[s
                         SELECT c.chunk_id, c.text
                         FROM chunks c
                         LEFT JOIN embeddings e ON e.chunk_id = c.chunk_id
-                        WHERE c.doc_id=? AND c.is_active=1 AND e.chunk_id IS NULL
+                        WHERE c.doc_id=? AND c.is_active=1
+                        AND (
+                            e.chunk_id IS NULL
+                            OR e.dims IS NULL
+                            OR e.dims <= 0
+                            OR e.vector IS NULL
+                            OR length(e.vector) != 4 * e.dims
+                        )
                         ORDER BY c.chunk_index
-                        """,
-                        (doc_id_existing,),
-                    )
+                        """, (doc_id_existing,))
                     rows = cur.fetchall()
                     if not do_embed:
                         conn.commit()
@@ -345,11 +355,16 @@ def process_document(conn: sqlite3.Connection, embed_fn: EmbedFn, config: dict[s
             SELECT c.chunk_id, c.text
             FROM chunks c
             LEFT JOIN embeddings e ON e.chunk_id = c.chunk_id
-            WHERE c.doc_id=? AND c.is_active=1 AND e.chunk_id IS NULL
+            WHERE c.doc_id=? AND c.is_active=1
+            AND (
+                e.chunk_id IS NULL
+                OR e.dims IS NULL
+                OR e.dims <= 0
+                OR e.vector IS NULL
+                OR length(e.vector) != 4 * e.dims
+            )
             ORDER BY c.chunk_index
-            """,
-            (doc_id,),
-        )
+            """, (doc_id,))
         rows = cur.fetchall()
 
         if not do_embed:
