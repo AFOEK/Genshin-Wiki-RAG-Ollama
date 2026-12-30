@@ -195,6 +195,30 @@ ALLOWED_ENTITY_TYPES = {
     "field_effect",
 
     # -------------------------------------------------------------------------
+    # Conditional combat systems
+    # -------------------------------------------------------------------------
+    "reaction_rule",
+    "reaction_condition",
+    "activation_condition",
+    "party_requirement",
+    "character_requirement",
+    "passive_requirement",
+    "power_source",
+    "regional_power",
+    "character_passive",
+    "team_state",
+    "aura_state",
+
+    # -------------------------------------------------------------------------
+    # Game versioning
+    # -------------------------------------------------------------------------
+    "game_version",
+    "game_update",
+    "balance_change",
+    "mechanic_revision",
+    "patch_note",
+
+    # -------------------------------------------------------------------------
     # Character-specific mechanics
     # -------------------------------------------------------------------------
     "special_mechanic",
@@ -407,6 +431,14 @@ RELATION_GROUP_TYPES = {
         "ESCAPED_FROM","SEALED","SEALED_BY",
         "DESTROYED","DESTROYED_BY",
     },
+    "conditional_combat": {
+        "HAS_POWER_SOURCE", "HAS_PASSIVE", "REQUIRES_PASSIVE", "REQUIRES_CHARACTER",
+        "REQUIRES_TEAM_STATE", "REQUIRES_PARTY_ENABLER", "ENABLES_CONVERSION", "REQUIRES_CONDITION",
+    },
+    "versioning": {
+        "INTRODUCED_IN", "MODIFIED_IN",
+        "REMOVED_IN", "AVAILABLE_SINCE", "REPLACED_BY",
+    },
     "religion": {
         "WORSHIPS","WORSHIPPED_BY","HAS_GNOSIS",
     },
@@ -499,6 +531,12 @@ RELATION_GROUP_RULES = {
     "combat_mechanics":
         "Require explicit descriptions of combat effects, scaling, "
         "resource generation, buffs, debuffs or activation conditions.",
+    "conditional_combat":
+        "Reaction eligibility requires explicit enabling conditions. "
+        "Distinguish the enabling character from the triggering character.",
+    "versioning":
+        "Version claims require explicit evidence. "
+        "Wiki revision timestamps do not establish game release versions.",
     "event":
         "Mere mention in an event is not participation; causality requires explicit causal evidence.",
     "chronology":

@@ -371,6 +371,38 @@ class Neo4jGraphRetriever:
 
         return {int(row["chunk_id"]): float(row["score"]) for row in rows if row.get("chunk_id") is not None}
 
+    def reaction_options(self, *, party: list[str], aura: str, trigger: str, game_version: str,) -> list[dict]:
+        party_keys = sorted({entity_key(name) for name in party if entity_key(name)})
+        if not party_keys:
+            return []
+
+        return self.client.query("""
+            MATCH (r:ReactionRule)
+                -[:VALID_IN]->(v:GameVersion)
+
+            WHERE v.key=$version
+              AND toLower(r.aura)=toLower($aura)
+              AND toLower(r.trigger)=toLower($trigger)
+              AND any(
+                  character IN $party
+                  WHERE character IN r.enablers
+              )
+
+            RETURN
+                r.name AS reaction,
+                r.family AS family,
+                r.base AS base_reaction,
+                r.aura AS aura,
+                r.trigger AS trigger,
+                v.key AS game_version,
+                [
+                    character IN $party
+                    WHERE character IN r.enablers
+                ] AS enabling_characters
+
+            ORDER BY reaction
+        """, party=party_keys, aura=aura, trigger=trigger, version=str(game_version),)
+
     def search(self, question:str, k:int)->list[tuple[int,float]]:
         if k<=0:
             return []

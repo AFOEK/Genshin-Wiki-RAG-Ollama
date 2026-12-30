@@ -132,6 +132,93 @@ neo4j:
     enabled: false
     min_score: 2
 
+  wiki_metadata:
+    enabled: true
+    ttl_hours: 168
+    limit: 10
+    strict: false
+
+    titles:
+      - Traveler
+      - Furina
+      - Zhongli
+      - Ineffa
+      - Lauma
+      - Columbina
+      - Zibai
+      - Sandrone
+      - Anastasya
+
+  reaction_rules:
+    enabled: true
+    game_version: "7.3"
+
+    rules:
+      - name: Lunar-Charged
+        family: Lunar Reaction
+        base: Electro-Charged
+
+        combinations:
+          - [Hydro, Electro]
+          - [Electro, Hydro]
+
+        enablers:
+          - Ineffa
+          - Flins
+          - Columbina
+
+      - name: Lunar-Bloom
+        family: Lunar Reaction
+        base: Bloom
+
+        combinations:
+          - [Hydro, Dendro]
+          - [Dendro, Hydro]
+
+        enablers:
+          - Lauma
+          - Nefer
+          - Columbina
+
+      - name: Lunar-Crystallize
+        family: Lunar Reaction
+        base: Crystallize
+
+        combinations:
+          - [Hydro, Geo]
+
+        enablers:
+          - Zibai
+          - Columbina
+          - Linnea
+
+      - name: Stellar-Conduct
+        family: Stellar Glimmer
+        base: Superconduct
+
+        combinations:
+          - [Cryo, Electro]
+          - [Electro, Cryo]
+
+        enablers:
+          - Sandrone
+          - Odette
+          - Traveler (Cryo)
+          - Anastasya
+
+      - name: Stellar Swirl
+        family: Stellar Glimmer
+        base: Swirl
+
+        combinations:
+          - [Cryo, Anemo]
+
+        enablers:
+          - Sandrone
+          - Odette
+          - Traveler (Cryo)
+          - Anastasya
+
   candidate_k: 200
   max_hops: 2
   rrf_weight: 0.75
@@ -318,7 +405,7 @@ hyde:
   timeout: 300
 
 versioning:
-  current: 702
+  current: 703
   aliases:
     luna 1: 600
     luna i: 600

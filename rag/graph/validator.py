@@ -80,6 +80,51 @@ COMBAT_SYSTEMS = {
     "progression_system",
     "reaction_requirement",
 }
+ABILITIES = {
+    "talent", "skill", "ability", "constellation", "ascension",
+    "stat", "buff", "debuff", "attack", "status_effect",
+    "vision", "delusion", "gnosis", "curse", "blessing",
+    "elemental_skill", "elemental_burst", "passive_talent",
+    "normal_attack", "charged_attack", "plunging_attack",
+}
+POWER_SOURCES = {
+    "power_source",
+    "regional_power",
+    "vision",
+    "delusion",
+    "gnosis",
+}
+CONDITIONS = {
+    "reaction_condition",
+    "activation_condition",
+    "party_requirement",
+    "character_requirement",
+    "passive_requirement",
+    "team_state",
+    "aura_state",
+}
+VERSIONS = {
+    "game_version",
+    "game_update",
+}
+VERSIONED_ENTITIES = (
+    PERSONS
+    | REACTIONS
+    | REACTION_FAMILIES
+    | ABILITIES
+    | COMBAT_SYSTEMS
+    | POWER_SOURCES
+    | WEAPONS_AND_GEAR
+    | QUESTS_AND_EVENTS
+    | ITEMS_AND_MATERIALS
+    | PLACES
+    | {
+        "character_passive",
+        "reaction_rule",
+        "enemy",
+        "boss",
+    }
+)
 DAMAGE_TYPES = {
     "damage_type",
     "reaction_damage",
@@ -98,13 +143,6 @@ RESOURCES = {
     "elemental_particle",
     "elemental_orb",
     "elemental_core",
-}
-ABILITIES = {
-    "talent", "skill", "ability", "constellation", "ascension",
-    "stat", "buff", "debuff", "attack", "status_effect",
-    "vision", "delusion", "gnosis", "curse", "blessing",
-    "elemental_skill", "elemental_burst", "passive_talent",
-    "normal_attack", "charged_attack", "plunging_attack",
 }
 COMBAT_SOURCES = (
     PERSONS
@@ -462,6 +500,73 @@ RELATION_CONSTRAINTS: dict[str, tuple[set[str], set[str]]] = {
     "ENABLES_MECHANIC": (
         COMBAT_SOURCES,
         COMBAT_SYSTEMS | ELEMENTAL_SYSTEMS,
+    ),
+
+    # Conditional combat
+    "HAS_POWER_SOURCE": (
+        PERSONS,
+        POWER_SOURCES,
+    ),
+
+    "HAS_PASSIVE": (
+        PERSONS,
+        {"character_passive", "passive_talent"},
+    ),
+
+    "REQUIRES_PASSIVE": (
+        REACTIONS | COMBAT_SYSTEMS,
+        {"character_passive", "passive_talent"},
+    ),
+
+    "REQUIRES_CHARACTER": (
+        REACTIONS | COMBAT_SYSTEMS | CONDITIONS,
+        PERSONS,
+    ),
+
+    "REQUIRES_TEAM_STATE": (
+        REACTIONS | COMBAT_SYSTEMS,
+        {"team_state"},
+    ),
+
+    "REQUIRES_PARTY_ENABLER": (
+        {"reaction_rule"} | CONDITIONS,
+        REACTIONS,
+    ),
+
+    "ENABLES_CONVERSION": (
+        PERSONS | ABILITIES | {"character_passive"},
+        REACTIONS,
+    ),
+
+    "REQUIRES_CONDITION": (
+        REACTIONS | COMBAT_SYSTEMS | ABILITIES,
+        CONDITIONS,
+    ),
+
+    # Versioning
+    "INTRODUCED_IN": (
+        VERSIONED_ENTITIES,
+        VERSIONS,
+    ),
+
+    "MODIFIED_IN": (
+        VERSIONED_ENTITIES,
+        VERSIONS,
+    ),
+
+    "REMOVED_IN": (
+        VERSIONED_ENTITIES,
+        VERSIONS,
+    ),
+
+    "AVAILABLE_SINCE": (
+        VERSIONED_ENTITIES,
+        VERSIONS,
+    ),
+
+    "REPLACED_BY": (
+        VERSIONED_ENTITIES,
+        VERSIONED_ENTITIES,
     ),
 
     # ── Quest / event ────────────────────────────────────────────────

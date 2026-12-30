@@ -16,6 +16,8 @@ from .extractor import GraphExtractor, extract_graph_from_chunk
 from .ontology import ALLOWED_RELATION_TYPE_SET
 from .entity_catalog import catalog_path
 from .prefilter import cheap_graph_filter
+from .wiki_metadata import sync_wiki_metadata
+from core.db import get_pipeline_meta, set_pipeline_meta, prepare_npmi_temp
 
 log = logging.getLogger(__name__)
 
@@ -417,6 +419,125 @@ def set_pipeline_meta(conn: sqlite3.Connection, namespace: str, key: str, value:
             updated_at=excluded.updated_at
     """,(namespace, key, value))
 
+def sync_reaction_rules(cfg: dict, client) -> None:
+    opts = (cfg.get("neo4j", {}).get("reaction_rules", {})) or {}
+
+    if not opts.get("enabled", False):
+        return
+
+    version = str(opts["game_version"])
+    rules = opts.get("rules", [])
+    if not rules:
+        raise ValueError("Reaction rules cannot be empty")
+
+    rows = []
+    elements = {
+        "Hydro", "Pyro", "Cryo", "Electro",
+        "Geo", "Anemo", "Dendro",
+    }
+
+    seen = set()
+    for rule in rules:
+        name = rule["name"]
+        reaction_key = entity_key(name)
+        enablers = sorted({
+            entity_key(character)
+            for character in rule["enablers"]
+            if entity_key(character)
+        })
+
+        if not enablers or not rule["combinations"]:
+            raise ValueError(f"Incomplete reaction rule: {name}")
+
+        for aura, trigger in rule["combinations"]:
+            if aura not in elements or trigger not in elements:
+                raise ValueError(f"Invalid reaction combination: {name}")
+
+            if aura == trigger:
+                raise ValueError(f"Identical reaction elements: {name}")
+
+            key = (
+                f"{version}:{reaction_key}:"
+                f"{aura}:{trigger}"
+            )
+
+            if key in seen:
+                raise ValueError(f"Duplicate reaction rule: {key}")
+
+            seen.add(key)
+            rows.append({
+                "key": key,
+                "name": name,
+                "reaction_key": reaction_key,
+                "family": rule["family"],
+                "base": rule["base"],
+                "aura": aura,
+                "trigger": trigger,
+                "enablers": enablers,
+            })
+
+    client.query("""
+        MERGE (v:GameVersion {key:$version})
+
+        WITH v
+
+        CALL (v) {
+            MATCH (r:ReactionRule)-[:VALID_IN]->(v)
+            WHERE r.source='curated'
+            DETACH DELETE r
+        }
+
+        WITH v
+        UNWIND $rows AS item
+
+        MERGE (r:ReactionRule {key:item.key})
+
+        SET r.name=item.name,
+            r.reaction_key=item.reaction_key,
+            r.family=item.family,
+            r.base=item.base,
+            r.aura=item.aura,
+            r.trigger=item.trigger,
+            r.enablers=item.enablers,
+            r.source='curated',
+            r.updated_at=datetime()
+
+        MERGE (r)-[:VALID_IN]->(v)
+
+        MERGE (reaction:Entity {key:item.reaction_key})
+        ON CREATE SET
+            reaction.name=item.name,
+            reaction.type='elemental_reaction',
+            reaction.aliases=[]
+
+        MERGE (reaction)-[:HAS_RULE]->(r)
+
+        MERGE (a:Entity {key:toLower(item.aura)})
+        ON CREATE SET
+            a.name=item.aura,
+            a.type='element',
+            a.aliases=[]
+
+        MERGE (t:Entity {key:toLower(item.trigger)})
+        ON CREATE SET
+            t.name=item.trigger,
+            t.type='element',
+            t.aliases=[]
+
+        MERGE (r)-[:REQUIRES_AURA]->(a)
+        MERGE (r)-[:TRIGGERED_BY_ELEMENT]->(t)
+
+        WITH r,item
+
+        UNWIND item.enablers AS character_key
+
+        MATCH (character:Entity {key:character_key})
+
+        MERGE (character)-[:ENABLES_RULE]->(r)
+    """, version=version, rows=rows,
+    )
+    log.info("[REACTIONS] version=%s rules=%d", version, len(rows),)
+
 def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool = False, prune: bool = True) -> None:
     if conn.in_transaction:
         raise RuntimeError("[GRAPH] Synchronization requires a dedicated connection")
@@ -424,11 +545,16 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
     db_path = conn.execute("PRAGMA database_list").fetchone()[2]
     lock_path = db_path + ".graph.lock"
     with FileLock(lock_path, timeout=0):
-        ensure_pipeline_meta_table(conn)
         set_pipeline_meta(conn, "neo4j", "sync_status", "running",)
         conn.commit()
         try:
             _sync_graph(cfg, conn, client, limit, force, prune,)
+            if limit is None:
+                sync_wiki_metadata(cfg, conn, client,)
+                sync_reaction_rules(cfg, client,)
+            else:
+                log.info("[GRAPH] Limited execution. Skipping metadata and reaction synchronization.")
+            
             ncfg = cfg.get("neo4j", {}) or {}
             npmi_cfg = ncfg.get("npmi", {}) or {}
             if npmi_cfg.get("enabled", False):
@@ -667,27 +793,7 @@ def update_npmi_counts(conn: sqlite3.Connection, windows, max_entities: int) -> 
     if max_entities < 2:
         raise ValueError("max_entities must be >= 2")
 
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS npmi_windows (
-            chunk_id INTEGER PRIMARY KEY,
-            body TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS npmi_counts (
-            a TEXT NOT NULL,
-            b TEXT NOT NULL,
-            n INTEGER NOT NULL CHECK(n >= 0),
-            PRIMARY KEY(a, b)
-        ) WITHOUT ROWID;
-
-        DROP TABLE IF EXISTS temp.npmi_incoming;
-
-        CREATE TEMP TABLE npmi_incoming (
-            chunk_id INTEGER PRIMARY KEY,
-            body TEXT NOT NULL
-        );
-    """)
-
+    prepare_npmi_temp(conn)
     added = 0
     removed = 0
     skipped = 0

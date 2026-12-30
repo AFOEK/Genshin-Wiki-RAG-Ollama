@@ -17,6 +17,26 @@ SCHEMA_QUERIES = [
     FOR (c:Chunk)
     REQUIRE c.chunk_id IS UNIQUE
     """,
+    """
+    CREATE CONSTRAINT wiki_page_key IF NOT EXISTS
+    FOR (p:WikiPage)
+    REQUIRE p.key IS UNIQUE
+    """,
+    """
+    CREATE CONSTRAINT wiki_snapshot_key IF NOT EXISTS
+    FOR (s:WikiSnapshot)
+    REQUIRE s.key IS UNIQUE
+    """,
+    """
+    CREATE CONSTRAINT reaction_rule_key IF NOT EXISTS
+    FOR (r:ReactionRule)
+    REQUIRE r.key IS UNIQUE
+    """,
+    """
+    CREATE CONSTRAINT game_version_key IF NOT EXISTS
+    FOR (v:GameVersion)
+    REQUIRE v.key IS UNIQUE
+    """,
 ]
 
 def ensure_schema(client: Neo4jClient) -> None:

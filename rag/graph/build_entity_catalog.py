@@ -562,17 +562,6 @@ def load_seed_catalog(path: Path) -> dict:
 
     return catalog
 
-def ensure_gliner_cache(conn: sqlite3.Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS gliner_cache (
-            cache_key TEXT PRIMARY KEY,
-            model_id TEXT NOT NULL,
-            candidate_key TEXT NOT NULL,
-            suggestions TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
 def gliner_cache_key(*, model_id: str, candidate_key: str, text: str, threshold: float, cache_version: int) -> str:
     payload = {
         "model": model_id,
@@ -592,7 +581,6 @@ def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> di
     if conn.in_transaction:
         raise RuntimeError("[GLINER] SQLite connection must be idle")
 
-    ensure_gliner_cache(conn)
     model_id = opts.get("model", "urchade/gliner_large-v2.1",)
     mode = str(opts.get("mode", "fallback")).lower()
     device = str(opts.get("device", "auto")).lower()
@@ -1001,11 +989,7 @@ def generate_catalog(conn, seed_catalog, *, fandom_api: str | None = None, categ
 
 def export_catalog(catalog, output_path: Path):
     output_path.parent.mkdir(parents=True, exist_ok=True,)
-
-    data = {
-        "entities": [catalog[key] for key in sorted(catalog)]
-    }
-
+    data = {"entities": [catalog[key] for key in sorted(catalog)]}
     temporary_path = output_path.with_suffix(".tmp")
     with temporary_path.open("w", encoding="utf-8") as f:
         yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False,)
@@ -1017,7 +1001,6 @@ def export_audit(audit, output_path: Path):
     with output_path.open("w", encoding="utf-8") as f:
         for row in audit:
             f.write(json.dumps(row, ensure_ascii=False,) + "\n")
-
 
 def build_entity_catalog(cfg: dict, conn: sqlite3.Connection) -> dict:
     ncfg = cfg.get("neo4j", {}) or {}

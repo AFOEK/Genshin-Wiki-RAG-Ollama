@@ -263,3 +263,36 @@ entities:
   - name: Internal Cooldown
     type: internal_cooldown
     aliases: []
+
+  # Regional power systems
+  - name: Moon Wheel
+    type: power_source
+    aliases:
+      - Moon Wheels
+
+  - name: Stellar Linchpin
+    type: power_source
+    aliases:
+      - Stellar Linchpins
+
+  - name: Moonsign
+    type: team_state
+    aliases: []
+
+  - name: Nascent Gleam
+    type: team_state
+    aliases:
+      - "Moonsign: Nascent Gleam"
+
+  - name: Ascendant Gleam
+    type: team_state
+    aliases:
+      - "Moonsign: Ascendant Gleam"
+
+  - name: Verdant Dew
+    type: combat_resource
+    aliases: []
+
+  - name: Radiance
+    type: combat_state
+    aliases: []
