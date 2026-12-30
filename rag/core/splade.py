@@ -258,19 +258,6 @@ def build_splade_from_sqlite(cfg: dict, *, overwrite: bool = False, limit: int |
             log.warning("[SPLADE] Recovering previous index")
             previous.rename(current_dir)
 
-        cache.execute("""
-            CREATE TABLE IF NOT EXISTS vectors (
-                id INTEGER PRIMARY KEY,
-                sig TEXT,
-                cols BLOB,
-                vals BLOB
-            )""")
-
-        cache.execute("""
-            CREATE TEMP TABLE active (
-                id INTEGER PRIMARY KEY
-            )""")
-
         generation = cache.execute("PRAGMA user_version").fetchone()[0]
         if overwrite:
             generation += 1

@@ -134,20 +134,17 @@ neo4j:
 
   wiki_metadata:
     enabled: true
+    discovery: automatic
     ttl_hours: 168
-    limit: 10
+    limit: null
     strict: false
 
-    titles:
-      - Traveler
-      - Furina
-      - Zhongli
-      - Ineffa
-      - Lauma
-      - Columbina
-      - Zibai
-      - Sandrone
-      - Anastasya
+    entity_types:
+      - character
+      - weapon
+      - artifact
+      - organization
+      - elemental_reaction
 
   reaction_rules:
     enabled: true

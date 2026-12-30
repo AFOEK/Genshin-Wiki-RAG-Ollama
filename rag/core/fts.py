@@ -1,8 +1,6 @@
 import sqlite3
 import logging
 
-from core.db import prepare_fts_temp
-
 log = logging.getLogger(__name__)
 
 def rebuild_chunks_fts(conn: sqlite3.Connection) -> dict:

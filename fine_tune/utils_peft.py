@@ -10,6 +10,8 @@ from peft import LoraConfig, VeraConfig, IA3Config, AdaLoraConfig, LoHaConfig, L
 from peft.optimizers import create_loraplus_optimizer
 import bitsandbytes as bnb
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 log = logging.getLogger(__name__)
 
 def load_cfg(root: str| None ,path: str | None) -> dict:
@@ -40,7 +42,8 @@ def format_template_path(value: str | Path, *, mode: str) -> str:
     return str(value).format(method=mode, method_name=mode, mode=mode)
 
 def resolve_template_path(value: str | Path, cfg: dict, *, method: str) -> Path:
-    return resolve_path(format_template_path(value, method=method), cfg)
+    formatted = format_template_path(value, mode=method,)
+    return resolve_path(REPO_ROOT, formatted, cfg,)
 
 def expand_path(value: str | Path) -> Path:
     raw = str(value).strip()
