@@ -25,6 +25,19 @@ import SendIcon from '@mui/icons-material/Send';
 import { askQuestion, getHealth } from './api';
 import type { AskResponse, HealthResponse } from './api';
 
+interface ChatHistoryItem {
+  id: string;
+  question: string;
+  answer: string;
+  retriever: string;
+  elapsed_ms: number;
+  created_at: number;
+}
+
+const HISTORY_KEY = 'genshin-rag-history-v1';
+const MAX_HISTORY = 50;
+const HISTORY_TTL = 30 * 24 * 60 * 60 * 1000;
+
 const RETRIEVERS = [
   '',
   'hybrid',
@@ -37,6 +50,32 @@ const RETRIEVERS = [
   'hybrid_graph',
 ];
 
+function loadHistory(): ChatHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+
+    if (!raw) return [];
+
+    const items = JSON.parse(raw);
+
+    if (!Array.isArray(items)) return [];
+
+    return items
+      .filter(
+        (item) =>
+          item &&
+          typeof item.id === 'string' &&
+          typeof item.question === 'string' &&
+          typeof item.answer === 'string' &&
+          typeof item.created_at === 'number' &&
+          Date.now() - item.created_at < HISTORY_TTL
+      )
+      .slice(0, MAX_HISTORY);
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
   const [question, setQuestion] = useState('');
   const [retriever, setRetriever] = useState('');
@@ -48,12 +87,24 @@ export default function App() {
   const [response, setResponse] = useState<AskResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [history, setHistory] = useState<ChatHistoryItem[]>(loadHistory);
 
   useEffect(() => {
     getHealth()
       .then(setHealth)
       .catch(() => setHealth(null));
   }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        HISTORY_KEY,
+        JSON.stringify(history)
+      );
+    } catch (error) {
+      console.warn('Failed to save chat history', error);
+    }
+  }, [history]);
 
   const handleSubmit = async () => {
     if (!question.trim() || loading) return;
@@ -69,11 +120,39 @@ export default function App() {
         show_context: showContext,
       });
       setResponse(res);
+      setHistory((previous) => {
+        const item: ChatHistoryItem = {
+          id: crypto.randomUUID(),
+          question: question.trim(),
+          answer: res.answer,
+          retriever: res.retriever,
+          elapsed_ms: res.elapsed_ms,
+          created_at: Date.now(),
+        };
+
+        return [item, ...previous].slice(0, MAX_HISTORY);
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
+  };
+
+  const restoreHistory = (item: ChatHistoryItem) => {
+    setQuestion(item.question);
+    setError(null);
+
+    setResponse({
+      answer: item.answer,
+      retriever: item.retriever,
+      elapsed_ms: item.elapsed_ms,
+    });
+  };
+
+  const clearHistory = () => {
+    setHistory([]);
+    localStorage.removeItem(HISTORY_KEY);
   };
 
   return (
@@ -188,6 +267,48 @@ export default function App() {
             {error}
           </Alert>
         )}
+
+        {history.length > 0 && (
+        <Paper elevation={1} className="p-4 mb-4">
+          <Stack
+            direction="row"
+            justifyContent="space-between"
+            alignItems="center"
+          >
+            <Typography variant="subtitle1">
+              Chat History
+            </Typography>
+
+            <Button
+              size="small"
+              color="error"
+              onClick={clearHistory}
+            >
+              Clear
+            </Button>
+          </Stack>
+
+          <Divider sx={{ my: 1 }} />
+
+          <Box sx={{ maxHeight: 240, overflowY: 'auto' }}>
+            {history.map((item) => (
+              <Button
+                key={item.id}
+                fullWidth
+                disabled={loading}
+                onClick={() => restoreHistory(item)}
+                sx={{
+                  justifyContent: 'flex-start',
+                  textTransform: 'none',
+                  textAlign: 'left',
+                }}
+              >
+                {item.question}
+              </Button>
+            ))}
+          </Box>
+        </Paper>
+      )}
 
         {response && (
           <Paper elevation={2} className="p-6">

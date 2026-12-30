@@ -174,6 +174,30 @@ retrieval_cache:
   ttl_seconds: 86400
   version: 2
 
+answer_cache:
+  enabled: true
+  max_entries: 5000
+  ttl_seconds: 86400
+
+chat_history:
+  enabled: true
+  storage: browser
+
+web:
+  warmup:
+    enabled: true
+    background: true
+    embedding: true
+    generation: false
+    faiss: true
+    turbovec: false
+    splade: false
+    reranker: false
+
+ollama:
+  qa_keep_alive: "5m"
+  embed_keep_alive: "15m"
+
 dataset_creation:
   workers: 1
   max_inflight: 1

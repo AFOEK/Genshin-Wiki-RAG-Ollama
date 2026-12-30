@@ -383,6 +383,52 @@ retrieval_cache:
   max_entries: 500000
   version: 1
 
+answer_cache:
+  enabled: true
+  path: data/cache/answer_cache.sqlite
+  version: 1
+  ttl_seconds: 86400
+  max_entries: 10000
+
+  cache_empty_answers: false
+  cache_failed_retrieval: false
+  cache_unverified_answers: false
+
+  semantic:
+    enabled: false
+    threshold: 0.98
+    candidate_k: 5
+
+chat_history:
+  enabled: true
+  storage: browser
+  max_conversations: 50
+  max_messages: 100
+  retention_days: 30
+
+  memory:
+    enabled: false
+    max_turns: 4
+    max_context_chars: 4000
+
+web:
+  warmup:
+    enabled: true
+    background: true
+    embedding: true
+    generation: true
+    faiss: true
+    turbovec: false
+    splade: false
+    reranker: false
+
+  streaming:
+    enabled: false
+
+  performance:
+    enabled: true
+    record_timings: true
+
 hyde:
   enabled: true
   model: qwen3.5:9b # deepseek-r1:14b
