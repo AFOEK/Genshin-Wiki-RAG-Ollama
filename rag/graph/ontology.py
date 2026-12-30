@@ -248,11 +248,41 @@ ALLOWED_ENTITY_TYPES = {
     "role",
     "occupation",
     "rank",
+    "epithet",
+    "codename",
+    "honorific",
+    "former_name",
+    "incarnation",
+    "persona",
+    "alternate_form",
+    "player_role",
     "concept",
     "ideology",
     "law",
     "language",
     "script",
+
+    # -------------------------------------------------------------------------
+    # Gameplay and progression
+    # -------------------------------------------------------------------------
+    "character_form",
+    "elemental_form",
+    "transformation",
+    "combat_stance",
+    "elemental_skill",
+    "elemental_burst",
+    "passive_talent",
+    "normal_attack",
+    "charged_attack",
+    "plunging_attack",
+
+    # -------------------------------------------------------------------------
+    # Narrative and game state
+    # -------------------------------------------------------------------------
+    "game_version",
+    "story_state",
+    "quest_state",
+    "timeline",
 
     # -------------------------------------------------------------------------
     # Fallback
@@ -339,8 +369,9 @@ RELATION_GROUP_TYPES = {
         "RECOMMENDED_FOR","RECOMMENDS",
     },
     "identity": {
-        "IDENTITY_OF","KNOWN_AS","HAS_TITLE",
-        "FORM_OF","INCARNATION_OF","CREATION_OF",
+        "IDENTITY_OF", "KNOWN_AS", "HAS_TITLE", "FORM_OF", "INCARNATION_OF",
+        "CREATION_OF", "CAN_BE", "HAS_ROLE", "HAS_EPITHET", "HAS_CODENAME",
+        "FORMERLY_KNOWN_AS", "TRANSFORMS_INTO", "ALTERNATE_FORM_OF",
     },
     "generic": {
         "ASSOCIATED_WITH","RELATED_TO",
@@ -629,6 +660,13 @@ ALLOWED_RELATION_TYPES = {
     "FORM_OF",
     "INCARNATION_OF",
     "CREATION_OF",
+    "CAN_BE",
+    "HAS_ROLE",
+    "HAS_EPITHET",
+    "HAS_CODENAME",
+    "FORMERLY_KNOWN_AS",
+    "TRANSFORMS_INTO",
+    "ALTERNATE_FORM_OF",
 
     # -------------------------------------------------------------------------
     # Weapons, food, and recommendations

@@ -92,7 +92,7 @@ neo4j:
       model: urchade/gliner_small-v2.1
       device: cpu
       threshold: 0.80
-      limit: none
+      limit: null
       max_chars: 1200
 
   npmi:

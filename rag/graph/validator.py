@@ -3,7 +3,8 @@ from .ontology import ALLOWED_RELATION_TYPE_SET
 # ─── Type sets ────────────────────────────────────────────────────────
 PERSONS = {
     "character", "playable_character", "npc", "human",
-    "deity", "archon", "adeptus", "spirit",
+    "deity", "archon", "adeptus", "spirit", "incarnation",
+    "persona",
 }
 ORGS = {
     "organization", "faction", "affiliation", "nation", "government",
@@ -40,6 +41,8 @@ ABILITIES = {
     "talent", "skill", "ability", "constellation", "ascension",
     "stat", "buff", "debuff", "attack", "status_effect",
     "vision", "delusion", "gnosis", "curse", "blessing",
+    "elemental_skill", "elemental_burst", "passive_talent",
+    "normal_attack", "charged_attack", "plunging_attack",
 }
 HISTORICAL = {
     "historical_event", "war", "battle", "incident",
@@ -57,7 +60,18 @@ CONCEPTS = {
     "title", "role", "occupation", "rank", "concept",
     "ideology", "law", "language", "script",
 }
-
+IDENTITY_NAMES = {
+    "title", "epithet", "former_name",
+    "codename", "honorific", 
+}
+ROLES = {
+    "role", "player_role",
+    "occupation", "rank",
+}
+FORMS = {
+    "alternate_form", "character_form", "elemental_form",
+    "transformation", "combat_stance",
+}
 CREATABLE = (
     PERSONS | ORGS | PLACES | ITEMS_AND_MATERIALS | WEAPONS_AND_GEAR
     | ABILITIES | QUESTS_AND_EVENTS | DOCUMENTS | HISTORICAL | MEDIA
@@ -270,13 +284,70 @@ RELATION_CONSTRAINTS: dict[str, tuple[set[str], set[str]]] = {
     "USES_WEAPON_TYPE":  (PERSONS, {"weapon_type"}),
 
     # ── Identity ──────────────────────────────────────────────────────
-    "IDENTITY_OF":       (CREATABLE | PERSONS, CREATABLE | PERSONS),
-    "KNOWN_AS":          (CREATABLE | PERSONS | ORGS,
-                          CREATABLE | PERSONS | ORGS | CONCEPTS),
-    "HAS_TITLE":         (PERSONS, CONCEPTS),
-    "FORM_OF":           (PERSONS | CREATABLE, PERSONS | CREATABLE),
-    "INCARNATION_OF":    (PERSONS, PERSONS),
-    "CREATION_OF":       (PERSONS | CREATABLE, PERSONS),
+    "IDENTITY_OF": (
+        PERSONS | CREATABLE,
+        PERSONS | CREATABLE,
+    ),
+
+    "KNOWN_AS": (
+        PERSONS | ORGS | CREATABLE,
+        PERSONS | ORGS | CONCEPTS | IDENTITY_NAMES,
+    ),
+
+    "HAS_TITLE": (
+        PERSONS | ORGS,
+        {"title", "honorific", "rank"},
+    ),
+
+    "FORM_OF": (
+        PERSONS | FORMS | CREATABLE,
+        PERSONS | FORMS | CREATABLE,
+    ),
+
+    "INCARNATION_OF": (
+        PERSONS,
+        PERSONS,
+    ),
+
+    "CREATION_OF": (
+        PERSONS | CREATABLE,
+        PERSONS | ORGS,
+    ),
+
+    "CAN_BE": (
+        PERSONS,
+        PERSONS | ROLES,
+    ),
+
+    "HAS_ROLE": (
+        PERSONS,
+        ROLES,
+    ),
+
+    "HAS_EPITHET": (
+        PERSONS | ORGS,
+        {"epithet", "title"},
+    ),
+
+    "HAS_CODENAME": (
+        PERSONS | ORGS,
+        {"codename"},
+    ),
+
+    "FORMERLY_KNOWN_AS": (
+        PERSONS | ORGS | PLACES,
+        PERSONS | ORGS | PLACES | IDENTITY_NAMES,
+    ),
+
+    "TRANSFORMS_INTO": (
+        PERSONS | FORMS,
+        PERSONS | FORMS,
+    ),
+
+    "ALTERNATE_FORM_OF": (
+        PERSONS | FORMS,
+        PERSONS | FORMS,
+    ),
 
     # ── Generic fallback ─────────────────────────────────────────────
     "ASSOCIATED_WITH":   (PERSONS | ORGS | CREATABLE | PLACES,

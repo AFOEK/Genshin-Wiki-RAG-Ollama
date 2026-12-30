@@ -1,4 +1,7 @@
 import spacy
+import warnings
+
+warnings.filterwarnings("ignore", message=r"This function is deprecated.*", module=r"^thinc\.util$", lineno=401)
 
 def create_nlp(method: str, model: str = "en_core_web_sm", device: str = "cpu"):
     if device == "cuda":

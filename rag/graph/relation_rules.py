@@ -208,9 +208,69 @@ LEXICAL_RULES: tuple[tuple[str, str, str], ...] = (
     ("item.sold.v1",        "SOLD_BY",         r"(?:is|was) sold by"),
 
     # ── Identity / aliasing ──────────────────────────────────────────
-    ("identity.known.v1",   "KNOWN_AS",        r"(?:is|was) (?:also |better |more commonly )?known as"),
-    ("identity.alias.v1",   "IDENTITY_OF",     r"(?:is|was) (?:an? )?(?:alias|identity|incarnation|form) of"),
-    ("identity.has_title.v1","HAS_TITLE",      r"(?:is|was) (?:the )?(?:holder|bearer) of (?:the )?title"),
+    (
+        "identity.known.v2",
+        "KNOWN_AS",
+        r"(?:is|was) (?:also |better |more commonly )?known as",
+    ),
+    (
+        "identity.alias.v2",
+        "IDENTITY_OF",
+        r"(?:is|was) (?:an? )?(?:alias|identity) of",
+    ),
+    (
+        "identity.form.v1",
+        "FORM_OF",
+        r"(?:is|was) (?:an? |the )?form of",
+    ),
+    (
+        "identity.incarnation.v1",
+        "INCARNATION_OF",
+        r"(?:is|was) (?:an? |the )?(?:re)?incarnation of",
+    ),
+    (
+        "identity.title.v2",
+        "HAS_TITLE",
+        r"(?:(?:is|was) (?:the )?(?:holder|bearer) of "
+        r"(?:the )?title|holds the title of|"
+        r"has the title of|was given the title of|"
+        r"is titled)(?: the)?",
+    ),
+    (
+        "identity.role.v1",
+        "HAS_ROLE",
+        r"(?:has|holds|assumes|takes on) (?:the )?role of",
+    ),
+    (
+        "identity.epithet.v1",
+        "HAS_EPITHET",
+        r"(?:has|bears|uses) (?:the )?epithet",
+    ),
+    (
+        "identity.codename.v1",
+        "HAS_CODENAME",
+        r"(?:uses|has|goes by) (?:the )?(?:code ?name)",
+    ),
+    (
+        "identity.former.v1",
+        "FORMERLY_KNOWN_AS",
+        r"(?:was formerly|was previously|was originally) known as",
+    ),
+    (
+        "identity.transform.v1",
+        "TRANSFORMS_INTO",
+        r"(?:transforms|transformed|changes|changed) into",
+    ),
+    (
+        "identity.alternate_form.v1",
+        "ALTERNATE_FORM_OF",
+        r"(?:is|was) (?:an? |the )?alternate form of",
+    ),
+    (
+        "identity.can_be.v1",
+        "CAN_BE",
+        r"can be (?:selected as |chosen as )?(?:the )?",
+    ),
 )
 
 
@@ -243,7 +303,7 @@ def lexical_candidates(sent):
     # Allow the source to be preceded by a clause separator
     # (", ", "; ", ": ", " — ") and the target to be followed by
     # sentence-ending punctuation.
-    if prefix and not prefix.endswith((",", ";", ":", "—", "–", "-")):
+    if (prefix and prefix.casefold() != "the" and not prefix.endswith((",", ";", ":", "—", "–", "-"))):
         return
     if suffix and suffix not in {"", ".", "?", "!", "..."}:
         return

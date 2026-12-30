@@ -79,7 +79,31 @@ RELATION_SIGNAL_PATTERNS = {
     ),
 
     "identity": (
-        (3, r"\b(?:known as|also known as|identity of|form of|incarnation of|creation of|has the title|holds the title)\b"),
+        (
+            3,
+            r"\b(?:known as|also known as|identity of|"
+            r"alias of|uses the alias|goes by the alias)\b",
+        ),
+        (
+            3,
+            r"\b(?:form of|alternate form of|incarnation of|"
+            r"reincarnation of|creation of|transforms into)\b",
+        ),
+        (
+            3,
+            r"\b(?:has the title|holds the title|"
+            r"given the title|bearer of the title|is titled)\b",
+        ),
+        (
+            3,
+            r"\b(?:role of|formerly known as|"
+            r"previously known as|originally known as)\b",
+        ),
+        (
+            3,
+            r"\b(?:codename|code name|epithet|"
+            r"chosen as|selected as)\b",
+        ),
     ),
 
     "generic": (

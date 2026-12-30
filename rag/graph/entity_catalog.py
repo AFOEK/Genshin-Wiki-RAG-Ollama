@@ -10,7 +10,9 @@ def catalog_path(cfg: dict) -> Path:
     value = ecfg.get("path", "entities.generated.yaml")
     return (graph_dir / value).resolve()
 
-def resolve_aliases(catalog: dict, audit: list[dict], blocked) -> None:
+def resolve_aliases(catalog: dict, audit: list[dict], blocked: set[str] | None = None) -> None:
+    if blocked is None:
+        blocked = set()
     claims = {}
     for key, row in catalog.items():
         aliases = row.get("aliases", [])
@@ -73,7 +75,7 @@ def install_catalog(nlp, path: Path) -> dict:
         }
 
     audit = []
-    resolve_aliases(catalog, audit)
+    resolve_aliases(catalog, audit,)
     if audit:
         raise ValueError(f"Rebuild catalog. Unresolved alias: {audit[0]}")
 

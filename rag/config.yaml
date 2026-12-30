@@ -90,13 +90,20 @@ neo4j:
     audit_path: entities.audit.jsonl
     fandom_categories:
       enabled: true
+      cache_ttl_hours: 170
+
+    name_discovery:
+      enabled: true
+      auto_aliases: true
+      auto_titles: true
+      min_documents: 2
 
     gliner:
       enabled: true
       model: urchade/gliner_small-v2.1
       device: auto
       threshold: 0.8
-      limit: none
+      limit: null
       max_chars: 1200
       cache_version: 1
 

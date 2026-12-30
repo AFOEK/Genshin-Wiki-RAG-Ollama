@@ -15,6 +15,7 @@ from gliner import GLiNER
 
 from .utils_graph import entity_key
 from .ontology import ALLOWED_ENTITY_TYPE_SET
+from .validator import PERSONS
 from .entity_catalog import catalog_path, resolve_aliases
 
 log = logging.getLogger(__name__)
@@ -160,6 +161,26 @@ ENTITY_TYPE_PATTERNS = {
     "book":
         r"book",
 }
+
+NAME_PATTERN = (
+    r"[A-Z][\w'’\-]*"
+    r"(?: (?:of|the|and|de|von|"
+    r"[A-Z][\w'’\-]*)){0,7}"
+)
+
+NAME_CLAIM_PATTERN = re.compile(
+    rf"^(?:The )?(?P<who>{NAME_PATTERN}) "
+    rf"(?P<cue>"
+    rf"uses the alias|"
+    rf"goes by the alias|"
+    rf"is also known as|"
+    rf"holds the title of|"
+    rf"was given the title of|"
+    rf"is titled"
+    rf") "
+    rf"(?:the )?"
+    rf"(?P<value>{NAME_PATTERN})[.!]?$"
+)
 
 def _fandom_category_members(api_url: str, category: str, *, session: requests.Session, timeout: float = 30.0, max_pages: int = 20) -> list[str]:
     titles: list[str] = []
@@ -498,8 +519,112 @@ def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> No
 
     log.info("[GLINER] completed new=%d cached=%d suggested=%d deferred=%d", processed, cache_hits, suggested, deferred,)
 
-def generate_catalog(conn, seed_catalog, *, fandom_api: str | None = None, category_cache_ttl_hours: float = 170.0):
-    catalog = {key: dict(row) for key, row in seed_catalog.items()}
+def discover_names(conn: sqlite3.Connection, catalog: dict, audit: list[dict], blocked: set, opts: dict) -> None:
+    if not opts.get("enabled", False):
+        return
+
+    min_documents = int(opts.get("min_documents", 2))
+    auto_aliases = bool(opts.get("auto_aliases", True))
+    auto_titles = bool(opts.get("auto_titles", True))
+
+    if min_documents < 1:
+        raise ValueError("min_documents must be positive")
+
+    protected = set(catalog) | set(blocked)
+    for item in catalog.values():
+        protected.update(entity_key(alias) for alias in item["aliases"])
+
+    claims = defaultdict(lambda: defaultdict(set))
+    rows = conn.execute("""
+        SELECT
+            d.doc_id,
+            c.chunk_id,
+            c.text
+        FROM docs d
+        JOIN chunks c ON c.doc_id = d.doc_id
+
+        WHERE d.source = 'genshin_wiki'
+          AND COALESCE(d.status, 1) = 1
+          AND c.is_active = 1
+          AND c.text IS NOT NULL
+
+          AND (
+              c.text LIKE '%alias %'
+              OR c.text LIKE '%known as %'
+              OR c.text LIKE '%title of %'
+              OR c.text LIKE '%is titled %'
+          )
+    """)
+
+    scanned = 0
+    for doc_id, chunk_id, text in rows:
+        scanned += 1
+        sentences = re.split(r"(?<=[.!?])\s+|[\r\n]+", text,)
+        for sentence in sentences:
+            sentence = " ".join(sentence.split())
+            match = NAME_CLAIM_PATTERN.fullmatch(sentence)
+            if not match:
+                continue
+
+            owner = entity_key(match["who"])
+            if catalog.get(owner, {}).get("type") not in PERSONS:
+                continue
+
+            cue = match["cue"]
+            value = match["value"]
+            key = entity_key(value)
+            if not key or key == owner:
+                continue
+
+            if cue.endswith("alias"):
+                kind = "alias"
+            elif cue == "is also known as":
+                kind = "review"
+            else:
+                kind = "title"
+
+            claims[key][(owner, kind, value)].add((doc_id, chunk_id))
+
+    aliases_added = 0
+    titles_added = 0
+    for key, group in sorted(claims.items()):
+        for (owner, kind, value), refs in sorted(group.items()):
+            support = len({doc_id for doc_id, _ in refs})
+
+            if key in protected:
+                status = "protected_name"
+            elif len(group) > 1:
+                status = "ambiguous_name_claim"
+            elif support < min_documents:
+                status = "insufficient_name_support"
+            elif kind == "alias" and auto_aliases:
+                catalog[owner]["aliases"].append(value)
+                aliases_added += 1
+                status = "auto_alias"
+            elif kind == "title" and auto_titles:
+                catalog[key] = {
+                    "name": value,
+                    "type": "title",
+                    "aliases": [],
+                }
+                titles_added += 1
+                status = "auto_title"
+            else:
+                status = "review_name"
+
+            audit.append({
+                "status": status,
+                "owner": owner,
+                "name": value,
+                "kind": kind,
+                "support": support,
+                "evidence": sorted(refs)[:5],
+            })
+
+    log.info("[CATALOG] Name discovery scanned=%d claims=%d aliases=%d titles=%d", scanned, len(claims), aliases_added, titles_added,)
+
+def generate_catalog(conn, seed_catalog, *, fandom_api: str | None = None, category_cache_ttl_hours: float = 170.0, name_discovery_cfg: dict | None = None,):
+    catalog = {key: {**row, "aliases": list(row.get("aliases", [])),} for key, row in seed_catalog.items()}
     audit = []
     candidates = defaultdict(list)
 
@@ -572,7 +697,7 @@ def generate_catalog(conn, seed_catalog, *, fandom_api: str | None = None, categ
                 "candidate_key": key,
             })
 
-    # Resolve aliases only after canonical discovery is complete.
+    discover_names(conn, catalog, audit, blocked, name_discovery_cfg or {},)
     resolve_aliases(catalog, audit, blocked)
     return catalog, audit
 
@@ -635,7 +760,7 @@ def build_entity_catalog(cfg: dict, conn: sqlite3.Connection) -> dict:
     previous_factory = conn.row_factory
     try:
         conn.row_factory = sqlite3.Row
-        catalog, audit = generate_catalog(conn, seed_catalog, fandom_api=fandom_api, category_cache_ttl_hours=cache_ttl)
+        catalog, audit = generate_catalog(conn, seed_catalog, fandom_api=fandom_api, category_cache_ttl_hours=cache_ttl, name_discovery_cfg=ccfg.get("name_discovery", {}) or {},)
     finally:
         conn.row_factory = previous_factory
 
