@@ -255,6 +255,25 @@ class Neo4jGraphRetriever:
         ncfg=cfg.get("neo4j",{}) or {}
         self.max_hops=max(1, min(3, int(ncfg.get("max_hops", 2))))
         self.exact_entity_boost=float(ncfg.get("exact_entity_boost", 2.0))
+        npmi_cfg = ncfg.get("npmi", {}) or {}
+        rcfg = npmi_cfg.get("retrieval", {}) or {}
+        self.npmi_enabled = bool(rcfg.get("enabled", False))
+        self.npmi_min_support = int(rcfg.get("min_support", 5))
+        self.npmi_min_score = float(rcfg.get("min_npmi", 0.45))
+        self.npmi_weight = float(rcfg.get("weight", 0.30))
+        self.npmi_max_neighbors = int(rcfg.get("max_neighbors", 10))
+
+        if not 0 <= self.npmi_min_score <= 1:
+            raise ValueError("Invalid retrieval NPMI threshold")
+
+        if not 0 <= self.npmi_weight <= 1:
+            raise ValueError("Invalid retrieval NPMI weight")
+
+        if self.npmi_min_support < 1:
+            raise ValueError("Invalid retrieval NPMI support")
+
+        if self.npmi_max_neighbors < 1:
+            raise ValueError("Invalid retrieval neighbor count")
 
     @staticmethod
     def _normalize(value:str)->str:
@@ -316,6 +335,42 @@ class Neo4jGraphRetriever:
 
         return out[:8]
 
+    def _npmi_scores(self, seed_keys: list[str], k: int,) -> dict[int, float]:
+        if not self.npmi_enabled or not seed_keys:
+            return {}
+
+        rows = self.client.query("""
+            MATCH (seed:Entity)
+            WHERE seed.key IN $seed_keys
+
+            CALL (seed) {
+                MATCH (seed)-[r:CO_OCCURS_WITH]-(other:Entity)
+
+                WHERE r.method = 'npmi'
+                  AND r.source = 'genshin_wiki'
+                  AND r.npmi >= $min_npmi
+                  AND r.support >= $min_support
+
+                RETURN other, r
+                ORDER BY r.npmi DESC, r.support DESC, other.key
+                LIMIT $max_neighbors
+            }
+
+            MATCH (seed)-[:MENTIONED_IN]->(c:Chunk)
+                  <-[:MENTIONED_IN]-(other)
+
+            WHERE c.source = 'genshin_wiki'
+
+            RETURN
+                c.chunk_id AS chunk_id,
+                max(r.npmi) AS score
+
+            ORDER BY score DESC, chunk_id
+            LIMIT $k
+        """, seed_keys=seed_keys, min_npmi=self.npmi_min_score, min_support=self.npmi_min_support, max_neighbors=self.npmi_max_neighbors, k=int(k),)
+
+        return {int(row["chunk_id"]): float(row["score"]) for row in rows if row.get("chunk_id") is not None}
+
     def search(self, question:str, k:int)->list[tuple[int,float]]:
         if k<=0:
             return []
@@ -326,6 +381,7 @@ class Neo4jGraphRetriever:
             return []
 
         hops=self.max_hops
+        candidate_k = k * 3 if self.npmi_enabled else k
         rows=self.client.query(f"""
             MATCH (seed:Entity)
             WHERE seed.key IN $seed_keys
@@ -359,11 +415,16 @@ class Neo4jGraphRetriever:
             RETURN chunk_id,max(score) AS score
             ORDER BY score DESC,chunk_id
             LIMIT $k
-        """, seed_keys=seed_keys, exact_boost=self.exact_entity_boost, k=int(k))
+        """, seed_keys=seed_keys, exact_boost=self.exact_entity_boost, k=int(candidate_k))
 
-        results=[(int(row["chunk_id"]),float(row["score"])) for row in rows if row.get("chunk_id") is not None]
+        scores = {int(row["chunk_id"]): float(row["score"]) for row in rows if row.get("chunk_id") is not None}
+        npmi_scores = self._npmi_scores(seed_keys, candidate_k,)
+        for chunk_id, association in npmi_scores.items():
+            base_score = scores.get(chunk_id, 1.0)
+            scores[chunk_id] = (base_score + self.npmi_weight * association)
 
-        log.info("[GRAPH] query=%r seeds=%s hops=%d candidates=%d", question, seed_keys, hops, len(results))
+        results = sorted(scores.items(), key=lambda item: (-item[1], item[0]),)[:k]
+        log.info("[GRAPH] query=%r seeds=%s hops=%d npmi=%s associations=%d candidates=%d returned=%d", question, seed_keys, hops, self.npmi_enabled, len(npmi_scores), len(scores), len(results),)
         return results
 
     def close(self):

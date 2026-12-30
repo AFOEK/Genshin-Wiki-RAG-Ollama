@@ -295,13 +295,20 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
     def get_graph_ret():
         uri = str(neo4j_cfg.get("uri","neo4j://localhost:7687"))
         database = str(neo4j_cfg.get("database", "neo4j"))
+        npmi_cfg = neo4j_cfg.get("npmi", {}) or {}
+        rcfg = npmi_cfg.get("retrieval", {}) or {}
         signature = (
             uri,
-            str(neo4j_cfg.get("user","neo4j")),
+            str(neo4j_cfg.get("user", "neo4j")),
             database,
-            str(neo4j_cfg.get("password_env","NEO4J_PASSWORD")),
-            int(neo4j_cfg.get("max_hops",2)),
-            float(neo4j_cfg.get("exact_entity_boost",2.0)),
+            str(neo4j_cfg.get("password_env", "NEO4J_PASSWORD")),
+            int(neo4j_cfg.get("max_hops", 2)),
+            float(neo4j_cfg.get("exact_entity_boost", 2.0)),
+            bool(rcfg.get("enabled", False)),
+            float(rcfg.get("min_npmi", 0.45)),
+            int(rcfg.get("min_support", 5)),
+            float(rcfg.get("weight", 0.30)),
+            int(rcfg.get("max_neighbors", 10)),
         )
 
         return RESOURCES.get(
@@ -1130,7 +1137,8 @@ def extract_possessive_entity(question: str) -> str | None:
 def retrieve_question_context(cfg: dict, question: str, *, retriever_name: str = "hybrid", direct_top_k: int = 12, broad_top_k: int = 60, backend: str | None = None) -> RetrievalResult:
     intent = detect_intent(question)
     build_subtypes = (detect_build_subtypes(question) if intent == "build" else set())
-    cache = get_retrieval_cache(cfg)
+    uses_graph = (retriever_name == "graph" or "graph" in HYBRID_FUSION_SPECS.get(retriever_name, set()))
+    cache = (None if uses_graph else get_retrieval_cache(cfg))
     if cache is None:
         return retrieve_question_context_uncached(
             cfg,

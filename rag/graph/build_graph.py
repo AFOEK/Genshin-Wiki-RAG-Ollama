@@ -3,6 +3,7 @@ import logging
 import hashlib
 import json
 import spacy
+import heapq
 
 from pathlib import Path
 from filelock import FileLock
@@ -435,6 +436,8 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
                     log.info("[NPMI] Skipping limited graph run")
                 elif not prune:
                     log.warning("[NPMI] Skipping because pruning is disabled")
+                else:
+                    sync_npmi(conn, client, npmi_cfg)
                 
         except BaseException as exc:
             conn.rollback()
@@ -651,8 +654,163 @@ def iter_entity_windows(client, batch_size: int = 500):
             ORDER BY chunk_id
         """, chunk_ids=chunk_ids)
 
+        if len(rows) != len(chunk_ids):
+            raise RuntimeError("[NPMI] Incomplete Neo4j window batch")
+
         for row in rows:
-            yield row["entities"]
+            yield int(row["chunk_id"]), row["entities"]
+
+def update_npmi_counts(conn: sqlite3.Connection, windows, max_entities: int) -> int:
+    if conn.in_transaction:
+        raise RuntimeError("[NPMI] SQLite connection must be idle")
+
+    if max_entities < 2:
+        raise ValueError("max_entities must be >= 2")
+
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS npmi_windows (
+            chunk_id INTEGER PRIMARY KEY,
+            body TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS npmi_counts (
+            a TEXT NOT NULL,
+            b TEXT NOT NULL,
+            n INTEGER NOT NULL CHECK(n >= 0),
+            PRIMARY KEY(a, b)
+        ) WITHOUT ROWID;
+
+        DROP TABLE IF EXISTS temp.npmi_incoming;
+
+        CREATE TEMP TABLE npmi_incoming (
+            chunk_id INTEGER PRIMARY KEY,
+            body TEXT NOT NULL
+        );
+    """)
+
+    added = 0
+    removed = 0
+    skipped = 0
+    with conn:
+        conn.execute("BEGIN")
+        for chunk_id, entities in windows:
+            keys = sorted(set(entities))
+
+            if len(keys) > max_entities:
+                skipped += 1
+                continue
+
+            conn.execute(
+                """
+                INSERT INTO npmi_incoming(chunk_id, body)
+                VALUES (?, ?)
+                """, (chunk_id, json.dumps(keys, ensure_ascii=False),),)
+
+        n = conn.execute("SELECT COUNT(*) FROM npmi_incoming").fetchone()[0]
+        if not n:
+            raise RuntimeError("[NPMI] Empty snapshot")
+
+        operations = (
+            ("npmi_windows", "npmi_incoming", -1),
+            ("npmi_incoming", "npmi_windows", 1),
+        )
+
+        for old_table, new_table, delta in operations:
+            rows = conn.execute(f"""
+                SELECT chunk_id, body FROM {old_table}
+                EXCEPT
+                SELECT chunk_id, body FROM {new_table}
+            """)
+
+            for chunk_id, body in rows:
+                keys = json.loads(body)
+                items = [(key, "") for key in keys]
+                items.extend(combinations(keys, 2))
+                if delta == -1:
+                    removed += 1
+                else:
+                    added += 1
+
+                conn.executemany(
+                    """
+                    INSERT INTO npmi_counts(a, b, n)
+                    VALUES (?, ?, MAX(0, ?))
+                    ON CONFLICT(a, b)
+                    DO UPDATE SET n = n + ?
+                    """, ((a, b, delta, delta) for a, b in items),)
+
+        conn.execute("""
+            DELETE FROM npmi_counts
+            WHERE n = 0
+        """)
+
+        conn.execute("""
+            DELETE FROM npmi_windows
+            WHERE chunk_id NOT IN (
+                SELECT chunk_id FROM npmi_incoming
+            )
+        """)
+
+        conn.execute("""
+            INSERT INTO npmi_windows(chunk_id, body)
+            SELECT chunk_id, body
+            FROM npmi_incoming
+            WHERE 1
+
+            ON CONFLICT(chunk_id)
+            DO UPDATE SET body = excluded.body
+            WHERE body <> excluded.body
+        """)
+
+    log.info("[NPMI] windows=%d added=%d removed=%d skipped=%d", n, added, removed, skipped,)
+    return int(n)
+
+def score_npmi_counts(conn: sqlite3.Connection, n: int, opts: dict) -> list[dict]:
+    minimum = int(opts.get("min_support", 5))
+    threshold = float(opts.get("min_npmi", 0.35))
+    max_edges = int(opts.get("max_edges", 10000))
+
+    if minimum < 1 or max_edges < 1:
+        raise ValueError("Invalid NPMI configuration")
+
+    if not 0 <= threshold <= 1:
+        raise ValueError("Invalid NPMI threshold")
+
+    rows = conn.execute("""
+        SELECT
+            p.a,
+            p.b,
+            p.n,
+            x.n,
+            y.n
+        FROM npmi_counts p
+
+        JOIN npmi_counts x
+          ON x.a = p.a AND x.b = ''
+
+        JOIN npmi_counts y
+          ON y.a = p.b AND y.b = ''
+
+        WHERE p.b <> ''
+          AND p.n >= ?
+          AND p.n < ?
+    """, (minimum, n))
+
+    def scores():
+        for a, b, ab, count_a, count_b in rows:
+            score = (ln(ab * n / (count_a * count_b)) / ln(n / ab))
+            if score < threshold:
+                continue
+
+            yield {
+                "a": a,
+                "b": b,
+                "support": ab,
+                "npmi": score,
+                "windows": n,
+            }
+
+    return heapq.nsmallest(max_edges, scores(), key=lambda edge: ( -edge["npmi"], -edge["support"], edge["a"], edge["b"],),)
 
 def score_pairs(windows, opts: dict) -> list[dict]:
     minimum = int(opts.get("min_support", 5))
@@ -711,7 +869,7 @@ def score_pairs(windows, opts: dict) -> list[dict]:
     log.info("[NPMI] qualified=%d retained=%d", len(edges), min(len(edges), max_edges),)
     return edges[:max_edges]
 
-def sync_npmi(client, opts: dict) -> None:
+def sync_npmi(conn: sqlite3.Connection, client, opts: dict) -> None:
     if not opts.get("enabled", False):
         return
 
@@ -721,7 +879,8 @@ def sync_npmi(client, opts: dict) -> None:
 
     log.info("[NPMI] Starting association calculation")
     windows = iter_entity_windows(client, batch_size=batch_size,)
-    edges = score_pairs(windows, opts)
+    n = update_npmi_counts(conn, windows, max_entities=int(opts.get("max_entities", 20)),)
+    edges = score_npmi_counts(conn, n, opts)
     client.query("""
         CALL () {
             MATCH (:Entity)-[r:CO_OCCURS_WITH]->(:Entity)

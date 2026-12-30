@@ -83,7 +83,27 @@ splade:
   candidate_k: 100
 
 neo4j:
-  enabled: false
+  enabled: true
+
+  entity_catalog:
+    auto_build: true
+    gliner:
+      enabled: true
+      model: urchade/gliner_small-v2.1
+      device: cpu
+      threshold: 0.80
+      limit: none
+      max_chars: 1200
+
+  npmi:
+    enabled: false
+
+    retrieval:
+      enabled: true
+      min_support: 5
+      min_npmi: 0.45
+      weight: 0.30
+      max_neighbors: 5
 
   nlp:
     model: en_core_web_sm

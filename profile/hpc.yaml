@@ -83,8 +83,34 @@ splade:
   rrf_weight: 0.75
 
 neo4j:
-  enabled: false
+  enabled: true
   sync_batch_size: 2000
+  entity_catalog:
+    auto_build: true
+
+    gliner:
+      enabled: true
+      model: urchade/gliner_large-v2.1
+      device: cuda
+      threshold: 0.80
+      limit: none
+      max_chars: 1200
+      cache_version: 1
+
+  npmi:
+    enabled: true
+    min_support: 5
+    min_npmi: 0.35
+    max_entities: 20
+    batch_size: 2000
+    max_edges: 10000
+
+    retrieval:
+      enabled: true
+      min_support: 5
+      min_npmi: 0.45
+      weight: 0.30
+      max_neighbors: 10
 
   nlp:
     model: en_core_web_trf

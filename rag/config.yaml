@@ -98,6 +98,7 @@ neo4j:
       threshold: 0.8
       limit: none
       max_chars: 1200
+      cache_version: 1
 
   npmi:
     enabled: true
@@ -106,6 +107,13 @@ neo4j:
     max_entities: 35
     batch_size: 500
     max_edges: 10000
+
+    retrieval:
+      enabled: true
+      min_support: 5
+      min_npmi: 0.45
+      weight: 0.30
+      max_neighbors: 25
 
   prefilter:
     enabled: false

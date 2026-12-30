@@ -345,47 +345,70 @@ def load_seed_catalog(path: Path) -> dict:
 
     return catalog
 
+def ensure_gliner_cache(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS gliner_cache (
+            cache_key TEXT PRIMARY KEY,
+            model_id TEXT NOT NULL,
+            candidate_key TEXT NOT NULL,
+            suggestions TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+def gliner_cache_key(*, model_id: str, candidate_key: str, text: str, threshold: float, cache_version: int) -> str:
+    payload = {
+        "model": model_id,
+        "candidate_key": candidate_key,
+        "text": text,
+        "threshold": threshold,
+        "cache_version": cache_version,
+        "labels": list(GLINER_LABEL_TO_TYPE.items()),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
 def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> None:
     if not opts.get("enabled", False):
         return
 
+    if conn.in_transaction:
+        raise RuntimeError("[GLINER] Cache requires an idle SQLite connection")
+
+    ensure_gliner_cache(conn)
     model_id = opts.get("model", "urchade/gliner_small-v2.1",)
     device = str(opts.get("device", "cpu")).lower()
     threshold = float(opts.get("threshold", 0.80))
-    limit = int(opts.get("limit", 100))
+    limit = opts.get("limit", 100)
+    limit = int(limit) if limit is not None else None
     max_chars = int(opts.get("max_chars", 1200))
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+    cache_version = int(opts.get("cache_version", 1))
 
-    if device.startswith("cuda") and not torch.cuda.is_available():
-        raise RuntimeError("[GLINER] CUDA is unavailable")
-
-    if limit < 1 or max_chars < 1:
-        raise ValueError("Invalid GLiNER limit or max_chars")
+    if (limit is not None and limit < 1) or max_chars < 1:
+        raise ValueError("Invalid GLiNER configuration")
 
     if not 0 <= threshold <= 1:
         raise ValueError("Invalid GLiNER threshold")
 
     invalid_types = (set(GLINER_LABEL_TO_TYPE.values()) - ALLOWED_ENTITY_TYPE_SET)
     if invalid_types:
-        raise ValueError(f"Invalid GLiNER ontology types: {invalid_types}")
-
-    candidates = [row for row in audit if row["status"] == "unclassified" and "chunk_id" in row]
-    if not candidates:
-        log.info("[GLINER] No unclassified candidates")
-        return
-
-    log.info("[GLINER] model=%s device=%s candidates=%d limit=%d", model_id, device, len(candidates), limit,)
-
-    model = GLiNER.from_pretrained(model_id)
-    model.to(device)
-    model.eval()
+        raise ValueError(f"Invalid GLiNER types: {invalid_types}")
 
     labels = list(GLINER_LABEL_TO_TYPE)
+
+    model = None
+    cache_hits = 0
     processed = 0
     suggested = 0
+    deferred = 0
 
-    for row in candidates:
+    for row in audit:
+        if row["status"] != "unclassified":
+            continue
+
+        if "chunk_id" not in row:
+            continue
+
         result = conn.execute(
             """
             SELECT substr(text, 1, ?)
@@ -393,47 +416,87 @@ def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> No
             WHERE chunk_id = ?
               AND is_active = 1
             """,
-            (max_chars, row["chunk_id"]),
-        ).fetchone()
+            (max_chars, row["chunk_id"])).fetchone()
 
         if not result or not result[0]:
             continue
 
         text = str(result[0])
+        candidate_key = row["candidate_key"]
+        cache_key = gliner_cache_key(model_id=model_id, candidate_key=candidate_key, text=text, threshold=threshold, cache_version=cache_version,)
+        cached = conn.execute(
+            """
+            SELECT suggestions
+            FROM gliner_cache
+            WHERE cache_key = ?
+            """,
+            (cache_key,),
+        ).fetchone()
 
-        with torch.inference_mode():
-            predictions = model.predict_entities(text, labels, threshold=threshold,)
+        if cached is not None:
+            suggestions = json.loads(cached[0])
+            cache_hits += 1
+        elif limit is not None and processed >= limit:
+            deferred += 1
+            continue
+        else:
+            if model is None:
+                if device == "auto":
+                    device = ("cuda" if torch.cuda.is_available() else "cpu")
 
-        suggestions = []
-        for prediction in predictions:
-            label = prediction["label"]
-            name = prediction["text"].strip()
+                if (device.startswith("cuda") and not torch.cuda.is_available()):
+                    raise RuntimeError("[GLINER] CUDA unavailable")
 
-            if label not in GLINER_LABEL_TO_TYPE:
-                continue
+                log.info("[GLINER] Loading model=%s device=%s", model_id, device,)
 
-            if entity_key(name) != row["candidate_key"]:
-                continue
+                model = GLiNER.from_pretrained(model_id)
+                model.to(device)
+                model.eval()
 
-            suggestions.append({
-                "text": name,
-                "type": GLINER_LABEL_TO_TYPE[label],
-                "score": float(prediction["score"]),
-            })
+            with torch.inference_mode():
+                predictions = model.predict_entities(text, labels, threshold=threshold,)
+
+            suggestions = []
+            for prediction in predictions:
+                label = prediction["label"]
+                name = prediction["text"].strip()
+
+                if label not in GLINER_LABEL_TO_TYPE:
+                    continue
+
+                if entity_key(name) != candidate_key:
+                    continue
+
+                suggestions.append({
+                    "text": name,
+                    "type": GLINER_LABEL_TO_TYPE[label],
+                    "score": float(prediction["score"]),
+                })
+
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO gliner_cache(
+                    cache_key,
+                    model_id,
+                    candidate_key,
+                    suggestions
+                )
+                VALUES (?, ?, ?, ?)
+                """, (cache_key, model_id, candidate_key, json.dumps(suggestions, ensure_ascii=False),),)
+
+            conn.commit()
+            processed += 1
+
+            if processed % 100 == 0:
+                log.info("[GLINER] processed=%d cached=%d", processed, cache_hits,)
 
         row["gliner_model"] = model_id
         row["suggestions"] = suggestions
-        processed += 1
+
         if suggestions:
             suggested += 1
 
-        if processed % 100 == 0:
-            log.info("[GLINER] processed=%d suggested=%d", processed, suggested,)
-
-        if processed >= limit:
-            break
-
-    log.info("[GLINER] completed processed=%d suggested=%d", processed, suggested,)
+    log.info("[GLINER] completed new=%d cached=%d suggested=%d deferred=%d", processed, cache_hits, suggested, deferred,)
 
 def generate_catalog(conn, seed_catalog, *, fandom_api: str | None = None, category_cache_ttl_hours: float = 170.0):
     catalog = {key: dict(row) for key, row in seed_catalog.items()}

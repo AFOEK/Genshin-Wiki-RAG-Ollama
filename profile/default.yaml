@@ -107,10 +107,10 @@ neo4j:
 
     gliner:
       enabled: true
-      model: urchade/gliner_small-v2.1
+      model: urchade/gliner_large-v2.1
       device: cuda
       threshold: 0.80
-      limit: 100
+      limit: none
       max_chars: 1200
 
     npmi:
@@ -120,6 +120,12 @@ neo4j:
       max_entities: 35
       batch_size: 500
       max_edges: 10000
+      retrieval:
+        enabled: true
+        min_support: 5
+        min_npmi: 0.45
+        weight: 0.30
+        max_neighbors: 25
 
   candidate_k: 200
   max_hops: 2
