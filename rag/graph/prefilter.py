@@ -56,6 +56,60 @@ RELATION_SIGNAL_PATTERNS = {
         (3, r"\b(?:has|possesses|possessed)\s+(?:a|an|the)?\s*(?:vision|delusion|gnosis)\b"),
         (3, r"\b(?:uses|wields|commands|controls)\s+(?:the\s+)?(?:pyro|hydro|anemo|electro|dendro|cryo|geo)\b"),
         (2, r"\b(?:resonates with|associated with)\s+(?:pyro|hydro|anemo|electro|dendro|cryo|geo)\b"),
+        (
+            3,
+            r"\bplayable\s+"
+            r"(?:pyro|hydro|anemo|electro|"
+            r"dendro|cryo|geo)\s+character\b",
+        ),
+        (
+            3,
+            r"\b(?:uses|wields)\s+"
+            r"(?:a\s+|an\s+|the\s+)?"
+            r"(?:sword|bow|polearm|claymore|catalyst)\b",
+        ),
+    ),
+
+    "reaction": (
+        (
+            3,
+            r"\b(?:elemental reaction|lunar reaction|"
+            r"stellar glimmer reaction)s?\b",
+        ),
+        (
+            3,
+            r"\b(?:lunar[- ]charged|lunar[- ]bloom|"
+            r"lunar[- ]crystallize|stellar[- ]conduct|"
+            r"stellar[- ]swirl)\b",
+        ),
+        (
+            3,
+            r"\b(?:triggers?|enables?|converts?|"
+            r"enhances?|modifies?)\b.{0,50}\breaction\b",
+        ),
+        (
+            2,
+            r"\b(?:reaction dmg|reaction damage|"
+            r"elemental mastery|elemental application)\b",
+        ),
+    ),
+
+    "combat_mechanics": (
+        (
+            3,
+            r"\b(?:scales with|based on|"
+            r"damage increased by|damage reduced by)\b",
+        ),
+        (
+            3,
+            r"\b(?:elemental skill|elemental burst|"
+            r"passive talent|internal cooldown)\b",
+        ),
+        (
+            3,
+            r"\b(?:generates energy|consumes energy|"
+            r"grants stacks?|consumes stacks?)\b",
+        ),
     ),
 
     "event": (

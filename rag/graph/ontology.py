@@ -136,6 +136,81 @@ ALLOWED_ENTITY_TYPES = {
     "blessing",
 
     # -------------------------------------------------------------------------
+    # Reaction systems
+    # -------------------------------------------------------------------------
+    "reaction_family",
+    "reaction_category",
+    "reaction_effect",
+    "reaction_requirement",
+    "reaction_modifier",
+    "reaction_damage",
+    "reaction_trigger",
+    "reaction_conversion",
+
+    # -------------------------------------------------------------------------
+    # Elemental mechanics
+    # -------------------------------------------------------------------------
+    "elemental_aura",
+    "elemental_application",
+    "elemental_infusion",
+    "elemental_gauge",
+    "elemental_resonance",
+    "elemental_absorption",
+    "elemental_shield",
+
+    # -------------------------------------------------------------------------
+    # Combat mechanics
+    # -------------------------------------------------------------------------
+    "combat_mechanic",
+    "combat_effect",
+    "combat_field",
+    "combat_resource",
+    "combat_stack",
+    "combat_state",
+    "damage_type",
+    "damage_instance",
+    "damage_multiplier",
+    "damage_modifier",
+    "damage_conversion",
+    "damage_bonus",
+    "damage_reduction",
+    "damage_absorption",
+    "resistance_reduction",
+    "defense_reduction",
+    "cooldown",
+    "internal_cooldown",
+    "energy_generation",
+    "energy_consumption",
+    "healing_effect",
+    "shield_effect",
+
+    # -------------------------------------------------------------------------
+    # Summons and constructs
+    # -------------------------------------------------------------------------
+    "summon",
+    "elemental_construct",
+    "elemental_core",
+    "elemental_particle",
+    "elemental_orb",
+    "field_effect",
+
+    # -------------------------------------------------------------------------
+    # Character-specific mechanics
+    # -------------------------------------------------------------------------
+    "special_mechanic",
+    "passive_effect",
+    "resource_meter",
+    "stance",
+    "transformation_state",
+
+    # -------------------------------------------------------------------------
+    # Version-specific systems
+    # -------------------------------------------------------------------------
+    "regional_mechanic",
+    "gameplay_system",
+    "progression_system",
+
+    # -------------------------------------------------------------------------
     # Quests / commissions / story content
     # -------------------------------------------------------------------------
     "quest",
@@ -339,6 +414,26 @@ RELATION_GROUP_TYPES = {
         "USES_ELEMENT","ASSOCIATED_WITH_ELEMENT","GRANTS_ELEMENT",
         "RESONATES_WITH","HAS_VISION","HAS_DELUSION","HAS_GNOSIS",
     },
+    "reaction": {
+        "BELONGS_TO_REACTION_FAMILY", "REACTION_VARIANT_OF",
+        "REQUIRES_ELEMENT", "REQUIRES_AURA",
+        "TRIGGERED_BY_ELEMENT", "ENABLES_REACTION",
+        "DISABLES_REACTION", "TRIGGERS_REACTION",
+        "CONVERTS_REACTION", "ENHANCES_REACTION",
+        "MODIFIES_REACTION", "GENERATES_EFFECT",
+        "GENERATES_FIELD", "GENERATES_CORE",
+        "CONSUMES_AURA", "APPLIES_AURA",
+    },
+
+    "combat_mechanics": {
+        "DEALS_DAMAGE_TYPE", "SCALES_WITH", "ENABLES_MECHANIC",
+        "INCREASES_DAMAGE", "REDUCES_DAMAGE", "REDUCES_RESISTANCE",
+        "REDUCES_DEFENSE", "GRANTS_BUFF", "APPLIES_DEBUFF",
+        "GENERATES_ENERGY", "CONSUMES_RESOURCE", "GENERATES_RESOURCE",
+        "GRANTS_STACK", "CONSUMES_STACK", "CREATES_SHIELD",
+        "SUMMONS", "ENHANCES_SKILL", "ENHANCES_BURST",
+        "REQUIRES_MECHANIC", 
+    },
     "event": {
         "PARTICIPATED_IN","INVOLVED_IN","APPEARS_IN","FEATURED_IN",
         "TAKES_PLACE_IN","OCCURRED_IN","OCCURRED_DURING",
@@ -397,6 +492,13 @@ RELATION_GROUP_RULES = {
         "Worship relations require explicit worship; merely being a deity does not establish worship.",
     "element":
         "Distinguish active elemental use, elemental association, Vision, Delusion and Gnosis possession.",
+    "reaction":
+        "Require explicit evidence for elemental requirements, "
+        "reaction conversions, activation conditions and effects. "
+        "Co-occurrence alone cannot establish a reaction.",
+    "combat_mechanics":
+        "Require explicit descriptions of combat effects, scaling, "
+        "resource generation, buffs, debuffs or activation conditions.",
     "event":
         "Mere mention in an event is not participation; causality requires explicit causal evidence.",
     "chronology":
@@ -680,4 +782,5 @@ ALLOWED_RELATION_TYPES = {
 }
 
 ALLOWED_ENTITY_TYPE_SET = set(ALLOWED_ENTITY_TYPES)
+ALLOWED_RELATION_TYPES.update(set().union(*RELATION_GROUP_TYPES.values()))
 ALLOWED_RELATION_TYPE_SET = set(ALLOWED_RELATION_TYPES)

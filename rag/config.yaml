@@ -100,12 +100,18 @@ neo4j:
 
     gliner:
       enabled: true
-      model: urchade/gliner_small-v2.1
+      model: urchade/gliner_large-v2.1
       device: auto
-      threshold: 0.8
+
+      mode: discovery
+      threshold: 0.80
       limit: null
       max_chars: 1200
-      cache_version: 1
+      cache_version: 2
+
+      auto_promote: true
+      min_documents: 3
+      min_name_length: 4
 
   npmi:
     enabled: true

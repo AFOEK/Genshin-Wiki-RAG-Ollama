@@ -1,4 +1,10 @@
 import re
+from .validator import PERSONS, ORGS, PLACES
+
+_ALLOWED_EXTRA_DEPS = {
+    "aux", "auxpass", "advmod",
+    "det", "compound",
+}
 
 VERB_TO_RELATION: dict[str, str] = {
     # Creation
@@ -94,6 +100,64 @@ LEXICAL_RULES: tuple[tuple[str, str, str], ...] = (
     ("element.v3",          "USES_ELEMENT",    r"uses (?:the )?(?:anemo|geo|electro|dendro|hydro|pyro|cryo) element"),
     ("element.v4",          "USES_ELEMENT",    r"(?:is|was) (?:an? )?(?:anemo|geo|electro|dendro|hydro|pyro|cryo) user"),
     ("element.v5",          "USES_ELEMENT",    r"(?:possesses|has|holds) (?:an? )?(?:vision|delusion) of (?:the )?(?:anemo|geo|electro|dendro|hydro|pyro|cryo)"),
+
+    # Elemental reactions
+    (
+        "reaction.family.v1",
+        "BELONGS_TO_REACTION_FAMILY",
+        r"(?:is|was) (?:a|an|the) "
+        r"(?:(?:type|form|variant) of )?",
+    ),
+    (
+        "reaction.variant.v1",
+        "REACTION_VARIANT_OF",
+        r"(?:is|was) (?:a|an|the) "
+        r"(?:enhanced |special |modified )?"
+        r"(?:variant|version) of",
+    ),
+    (
+        "reaction.requires_element.v1",
+        "REQUIRES_ELEMENT",
+        r"(?:requires|needs) "
+        r"(?:the application of )?",
+    ),
+    (
+        "reaction.enables.v1",
+        "ENABLES_REACTION",
+        r"(?:enables|enabled|allows triggering)",
+    ),
+    (
+        "reaction.triggers.v1",
+        "TRIGGERS_REACTION",
+        r"(?:triggers|triggered|can trigger)",
+    ),
+    (
+        "reaction.enhances.v1",
+        "ENHANCES_REACTION",
+        r"(?:enhances|enhanced|strengthens)",
+    ),
+    (
+        "reaction.generates.v1",
+        "GENERATES_EFFECT",
+        r"(?:creates|generates|produces|summons)"
+        r"(?: a| an| the)?",
+    ),
+    (
+        "combat.scaling.v1",
+        "SCALES_WITH",
+        r"(?:scales with|scales based on|"
+        r"is based on|depends on)",
+    ),
+    (
+        "combat.resource.v1",
+        "CONSUMES_RESOURCE",
+        r"(?:consumes|consumed|spends)",
+    ),
+    (
+        "combat.buff.v1",
+        "GRANTS_BUFF",
+        r"(?:grants|provides)(?: a| an| the)?",
+    ),
 
     # ── Creation / ownership ─────────────────────────────────────────
     ("creation.active.v1",  "CREATED",         r"created"),
@@ -288,6 +352,94 @@ _LEADING_MODIFIERS_RE = re.compile(
 def _strip_leading_modifiers(text: str) -> str:
     return _LEADING_MODIFIERS_RE.sub("", text.strip())
 
+def typed_candidates(sent, catalog: dict):
+    mentions = list(sent.ents)
+    if len(mentions) < 2:
+        return
+
+    text = sent.doc.text
+    for source, target in zip(mentions, mentions[1:],):
+        a = catalog.get(source.ent_id_)
+        b = catalog.get(target.ent_id_)
+        if not a or not b:
+            continue
+
+        if source.ent_id_ == target.ent_id_:
+            continue
+
+        source_type = a["type"]
+        target_type = b["type"]
+        gap = " ".join(text[source.end_char:target.start_char].casefold().split())
+        prefix = " ".join(text[sent.start_char:source.start_char].casefold().split())
+        tail = " ".join(text[target.end_char:sent.end_char].casefold().split())
+        if len(gap) > 100:
+            continue
+
+        if prefix not in {"", "the"}:
+            continue
+
+        if source_type in PERSONS:
+            if target_type == "element":
+                if (
+                    re.fullmatch(
+                        r"is (?:a|an)(?: playable)?",
+                        gap,
+                    )
+                    and re.fullmatch(
+                        r"(?:character|user)"
+                        r"(?: in genshin impact)?[.!]?",
+                        tail,
+                    )
+                ):
+                    yield (source, "USES_ELEMENT", target, "typed.element.v2",)
+                elif (gap in {"uses", "wields", "controls"} and tail in {"", ".", "!"}):
+                    yield (source, "USES_ELEMENT", target, "typed.element.v3",)
+            elif target_type == "weapon_type":
+                if (
+                    re.fullmatch(
+                        r"(?:uses|wields)(?: a| an| the)?",
+                        gap,
+                    ) and tail in {"", ".", "!"}):
+                    yield (source, "USES_WEAPON_TYPE", target, "typed.weapon.v2",)
+            elif target_type in ORGS:
+                if (
+                    re.fullmatch(
+                        r"(?:is|was) (?:a |an |the )?"
+                        r"(?:current |founding |active )?"
+                        r"member of(?: the)?",
+                        gap,
+                    )
+                    and (
+                        tail in {"", ".", "!"}
+                        or tail.startswith("in ")
+                    )
+                ):
+                    yield (source, "MEMBER_OF", target, "typed.membership.v2",)
+            elif target_type in PLACES:
+                if (
+                    gap in {
+                        "lives in",
+                        "resides in",
+                        "dwells in",
+                    }
+                    and tail in {"", ".", "!"}
+                ):
+                    yield (source, "RESIDES_IN", target, "typed.residence.v2",)
+            elif target_type in {
+                "title",
+                "honorific",
+                "rank",
+            }:
+                if (
+                    gap in {
+                        "holds the title of",
+                        "has the title of",
+                        "was given the title of",
+                        "is titled",
+                    }
+                    and tail in {"", ".", "!"}
+                ):
+                    yield (source, "HAS_TITLE", target, "typed.title.v2",)
 
 def lexical_candidates(sent):
     """Yield (source_entity, relation, target_entity, rule_id) tuples."""
@@ -317,18 +469,17 @@ def lexical_candidates(sent):
     if stripped and stripped != between:
         candidates.append(stripped)
 
+    seen = set()
     for candidate in candidates:
         for rule_id, relation, pattern in LEXICAL_RULES:
-            if re.fullmatch(pattern, candidate, flags=re.IGNORECASE):
-                yield source, relation, target, rule_id
-                return  # first match wins per sentence
+            if not re.fullmatch(pattern, candidate, flags=re.IGNORECASE,):
+                continue
 
+            if relation in seen:
+                continue
 
-_ALLOWED_EXTRA_DEPS = {
-    "aux", "auxpass", "advmod",
-    "det", "compound",
-}
-
+            seen.add(relation)
+            yield source, relation, target, rule_id
 
 def _check_extra_tokens(sent, root, covered_indices):
     """Reject sentences with tokens that break the verb-argument pattern.

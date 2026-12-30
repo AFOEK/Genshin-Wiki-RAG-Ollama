@@ -49,3 +49,217 @@ entities:
   - name: Bow
     type: weapon_type
     aliases: []
+
+  # ============================================================
+  # Elements
+  # ============================================================
+
+  - name: Hydro
+    type: element
+    aliases: []
+
+  - name: Pyro
+    type: element
+    aliases: []
+
+  - name: Cryo
+    type: element
+    aliases: []
+
+  - name: Electro
+    type: element
+    aliases: []
+
+  - name: Dendro
+    type: element
+    aliases: []
+
+  # ============================================================
+  # Standard elemental reactions
+  # ============================================================
+
+  - name: Vaporize
+    type: elemental_reaction
+    aliases: []
+
+  - name: Melt
+    type: elemental_reaction
+    aliases: []
+
+  - name: Overloaded
+    type: elemental_reaction
+    aliases:
+      - Overload
+
+  - name: Electro-Charged
+    type: elemental_reaction
+    aliases:
+      - Electro Charged
+
+  - name: Superconduct
+    type: elemental_reaction
+    aliases: []
+
+  - name: Frozen
+    type: elemental_reaction
+    aliases:
+      - Freeze
+
+  - name: Swirl
+    type: elemental_reaction
+    aliases: []
+
+  - name: Crystallize
+    type: elemental_reaction
+    aliases:
+      - Crystallise
+
+  - name: Burning
+    type: elemental_reaction
+    aliases: []
+
+  - name: Bloom
+    type: elemental_reaction
+    aliases: []
+
+  - name: Hyperbloom
+    type: elemental_reaction
+    aliases: []
+
+  - name: Burgeon
+    type: elemental_reaction
+    aliases: []
+
+  - name: Quicken
+    type: elemental_reaction
+    aliases: []
+
+  - name: Aggravate
+    type: elemental_reaction
+    aliases: []
+
+  - name: Spread
+    type: elemental_reaction
+    aliases: []
+
+  - name: Shattered
+    type: elemental_reaction
+    aliases:
+      - Shatter
+
+  # ============================================================
+  # Reaction families
+  # ============================================================
+
+  - name: Lunar Reaction
+    type: reaction_family
+    aliases:
+      - Lunar Reactions
+      - Lunar reaction
+      - Lunar reactions
+
+  - name: Stellar Glimmer
+    type: reaction_family
+    aliases:
+      - Stellar Glimmer Reaction
+      - Stellar Glimmer Reactions
+      - Stellar Glimmer reaction
+      - Stellar Glimmer reactions
+      - Stellar-Glimmer
+
+  # ============================================================
+  # Lunar reactions
+  # ============================================================
+
+  - name: Lunar-Charged
+    type: elemental_reaction
+    aliases:
+      - Lunar Charged
+
+  - name: Lunar-Bloom
+    type: elemental_reaction
+    aliases:
+      - Lunar Bloom
+
+  - name: Lunar-Crystallize
+    type: elemental_reaction
+    aliases:
+      - Lunar Crystallize
+      - Lunar-Crystallise
+
+  # ============================================================
+  # Stellar Glimmer reactions
+  # ============================================================
+
+  - name: Stellar-Conduct
+    type: elemental_reaction
+    aliases:
+      - Stellar Conduct
+
+  - name: Stellar Swirl
+    type: elemental_reaction
+    aliases:
+      - Stellar-Swirl
+
+  # ============================================================
+  # Reaction effects and constructs
+  # ============================================================
+
+  - name: Dendro Core
+    type: elemental_core
+    aliases:
+      - Dendro Cores
+
+  - name: Moondrift
+    type: elemental_construct
+    aliases:
+      - Moondrifts
+
+  - name: Moondrift Harmony
+    type: reaction_effect
+    aliases: []
+
+  - name: Starlight Prism
+    type: elemental_construct
+    aliases:
+      - Starlight Prisms
+
+  - name: Polestar Field
+    type: combat_field
+    aliases: []
+
+  - name: Stellar Vortex
+    type: reaction_effect
+    aliases:
+      - Stellar Vortices
+
+  - name: Stellar Linchpin
+    type: special_mechanic
+    aliases: []
+
+  # ============================================================
+  # Combat statistics
+  # ============================================================
+
+  - name: Elemental Mastery
+    type: stat
+    aliases: []
+
+  - name: Energy Recharge
+    type: stat
+    aliases: []
+
+  - name: CRIT Rate
+    type: stat
+    aliases:
+      - Crit Rate
+
+  - name: CRIT DMG
+    type: stat
+    aliases:
+      - Critical Damage
+      - Crit Damage
+
+  - name: Internal Cooldown
+    type: internal_cooldown
+    aliases: []

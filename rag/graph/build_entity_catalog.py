@@ -50,18 +50,77 @@ FANDOM_CATEGORY_TO_TYPE: list[tuple[str, str]] = [
 ]
 
 GLINER_LABEL_TO_TYPE = {
+    # Characters and beings
     "fictional character": "character",
-    "organization": "organization",
-    "location": "location",
-    "city": "city",
-    "weapon": "weapon",
-    "artifact": "artifact",
-    "quest": "quest",
-    "event": "event",
+    "playable character": "playable_character",
+    "non-player character": "npc",
+    "deity": "deity",
+    "dragon": "dragon",
     "monster": "monster",
-    "book": "book",
+    "animal": "animal",
+
+    # Elemental systems
+    "elemental reaction": "elemental_reaction",
+    "reaction family": "reaction_family",
+    "reaction effect": "reaction_effect",
+    "elemental skill": "elemental_skill",
+    "elemental burst": "elemental_burst",
+    "passive talent": "passive_talent",
+    "elemental construct": "elemental_construct",
+    "combat mechanic": "combat_mechanic",
+    "combat field": "combat_field",
+    "combat resource": "combat_resource",
+    "damage type": "damage_type",
+    "character attribute": "stat",
+    "gameplay system": "gameplay_system",
+
+    # Organizations
+    "organization": "organization",
+    "faction": "faction",
+    "clan": "clan",
+    "guild": "guild",
+    "family": "family",
+
+    # Geography
+    "country": "nation",
+    "geographical region": "region",
+    "city": "city",
+    "village": "village",
+    "island": "island",
+    "mountain": "mountain",
+    "location": "location",
+
+    # Equipment
+    "weapon": "weapon",
+    "weapon type": "weapon_type",
+    "artifact": "artifact",
+    "artifact set": "artifact_set",
+
+    # Gameplay
+    "element": "element",
+    "elemental reaction": "elemental_reaction",
+    "combat skill": "skill",
+    "talent": "talent",
+    "constellation": "constellation",
+    "boss": "boss",
+    "enemy": "enemy",
+
+    # Items
+    "crafting material": "material",
     "food": "food",
-    "material": "material",
+    "currency": "currency",
+    "gadget": "gadget",
+
+    # Narrative
+    "quest": "quest",
+    "historical event": "historical_event",
+    "event": "event",
+    "book": "book",
+
+    # Identity
+    "honorary title": "title",
+    "occupation": "occupation",
+    "rank": "rank",
 }
 
 ENTITY_TYPE_PATTERNS = {
@@ -69,16 +128,58 @@ ENTITY_TYPE_PATTERNS = {
         r"playable (?:anemo |geo |electro |dendro |hydro |pyro |cryo )?character",
     
     "skill":
-        r"elemental skill",
+        r"combat skill",
 
     "talent":
-        r"elemental burst|passive talent|combat talent",
+        r"combat talent",
 
     "constellation":
         r"constellation",
 
     "elemental_reaction":
-        r"elemental reaction",
+        r"(?:elemental reaction|"
+        r"lunar reaction|"
+        r"stellar glimmer reaction|"
+        r"transformative reaction|"
+        r"amplifying reaction|"
+        r"additive reaction)",
+
+    "reaction_family":
+        r"(?:family|group|category|set) of "
+        r"(?:elemental )?reactions",
+
+    "elemental_skill":
+        r"elemental skill",
+
+    "elemental_burst":
+        r"elemental burst",
+
+    "passive_talent":
+        r"passive talent",
+
+    "elemental_construct":
+        r"elemental construct|geo construct",
+
+    "combat_mechanic":
+        r"combat mechanic|combat system",
+
+    "gameplay_system":
+        r"gameplay system|gameplay mechanic",
+
+    "combat_field":
+        r"combat field",
+
+    "internal_cooldown":
+        r"internal cooldown",
+
+    "elemental_resonance":
+        r"elemental resonance",
+
+    "elemental_infusion":
+        r"elemental infusion",
+
+    "elemental_shield":
+        r"elemental shield",
     
     "npc":
         r"non-playable character|npc",
@@ -180,6 +281,15 @@ NAME_CLAIM_PATTERN = re.compile(
     rf") "
     rf"(?:the )?"
     rf"(?P<value>{NAME_PATTERN})[.!]?$"
+)
+
+REACTION_DEFINITION_PATTERN = re.compile(
+    r"^(?P<name>[\w'’\- ]{2,100}?)"
+    r"\s+is\s+(?:a|an|the)\s+"
+    r"(?P<family>[A-Z][\w'’\-]*"
+    r"(?:\s+[A-Z][\w'’\-]*){0,3})"
+    r"\s+[Rr]eaction\b",
+    re.MULTILINE,
 )
 
 def _fandom_category_members(api_url: str, category: str, *, session: requests.Session, timeout: float = 30.0, max_pages: int = 20) -> list[str]:
@@ -322,10 +432,96 @@ def iter_entity_candidates(conn):
     for row in conn.execute(query):
         yield dict(row)
 
+def iter_gliner_candidates(conn: sqlite3.Connection, audit: list[dict], mode: str):
+    if mode == "discovery":
+        query = """
+            SELECT
+                d.doc_id,
+                d.title,
+                d.url,
+                c.chunk_id,
+                c.text
+            FROM docs d
+            JOIN chunks c ON c.doc_id = d.doc_id
+
+            WHERE d.source = 'genshin_wiki'
+              AND COALESCE(d.status, 1) = 1
+              AND c.is_active = 1
+              AND c.text IS NOT NULL
+              AND LENGTH(TRIM(c.text)) > 0
+
+            ORDER BY c.chunk_id
+        """
+
+        for row in conn.execute(query):
+            yield {
+                "doc_id": row[0],
+                "title": row[1],
+                "url": row[2],
+                "chunk_id": row[3],
+                "text": row[4],
+            }
+
+        returnREACTION_DEFINITION_PATTERN = re.compile(
+    r"^(?P<name>[\w'’\- ]{2,100}?)"
+    r"\s+is\s+(?:a|an|the)\s+"
+    r"(?P<family>[A-Z][\w'’\-]*"
+    r"(?:\s+[A-Z][\w'’\-]*){0,3})"
+    r"\s+[Rr]eaction\b",
+    re.MULTILINE,
+)
+
+    if mode == "validation":
+        statuses = {
+            "auto_classified",
+            "covered_by_seed",
+            "unclassified",
+            "ambiguous_type",
+        }
+    elif mode == "fallback":
+        statuses = {"unclassified"}
+    else:
+        raise ValueError(f"Unknown GLiNER mode: {mode}")
+
+    for row in audit:
+        if row.get("status") not in statuses:
+            continue
+
+        if "chunk_id" not in row:
+            continue
+
+        result = conn.execute(
+            """
+            SELECT text
+            FROM chunks
+            WHERE chunk_id = ?
+              AND is_active = 1
+            """,
+            (row["chunk_id"],),
+        ).fetchone()
+
+        if not result or not result[0]:
+            continue
+
+        yield {
+            "doc_id": row["doc_id"],
+            "title": row["name"],
+            "url": row.get("url"),
+            "chunk_id": row["chunk_id"],
+            "text": result[0],
+        }
+
+
 def classify_entity(title: str, text: str):
     title = title.strip()
     if not title:
         return None, None
+
+    for match in REACTION_DEFINITION_PATTERN.finditer(text):
+        name = match.group("name").strip()
+        if entity_key(name) != entity_key(title):
+            continue
+        return "elemental_reaction", match.group(0)
 
     escaped_title = re.escape(title)
     matches = []
@@ -389,62 +585,49 @@ def gliner_cache_key(*, model_id: str, candidate_key: str, text: str, threshold:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> None:
+def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> dict:
     if not opts.get("enabled", False):
-        return
+        return {"enabled": False}
 
     if conn.in_transaction:
-        raise RuntimeError("[GLINER] Cache requires an idle SQLite connection")
+        raise RuntimeError("[GLINER] SQLite connection must be idle")
 
     ensure_gliner_cache(conn)
-    model_id = opts.get("model", "urchade/gliner_small-v2.1",)
-    device = str(opts.get("device", "cpu")).lower()
+    model_id = opts.get("model", "urchade/gliner_large-v2.1",)
+    mode = str(opts.get("mode", "fallback")).lower()
+    device = str(opts.get("device", "auto")).lower()
     threshold = float(opts.get("threshold", 0.80))
+    max_chars = int(opts.get("max_chars", 1200))
+    cache_version = int(opts.get("cache_version", 2))
     limit = opts.get("limit", 100)
     limit = int(limit) if limit is not None else None
-    max_chars = int(opts.get("max_chars", 1200))
-    cache_version = int(opts.get("cache_version", 1))
+    if limit is not None and limit < 1:
+        raise ValueError("Invalid GLiNER limit")
 
-    if (limit is not None and limit < 1) or max_chars < 1:
+    if max_chars < 1 or not 0 <= threshold <= 1:
         raise ValueError("Invalid GLiNER configuration")
 
-    if not 0 <= threshold <= 1:
-        raise ValueError("Invalid GLiNER threshold")
-
-    invalid_types = (set(GLINER_LABEL_TO_TYPE.values()) - ALLOWED_ENTITY_TYPE_SET)
-    if invalid_types:
-        raise ValueError(f"Invalid GLiNER types: {invalid_types}")
-
-    labels = list(GLINER_LABEL_TO_TYPE)
+    invalid = (set(GLINER_LABEL_TO_TYPE.values()) - ALLOWED_ENTITY_TYPE_SET)
+    if invalid:
+        raise ValueError(f"Unknown ontology types: {invalid}")
 
     model = None
-    cache_hits = 0
+    labels = list(GLINER_LABEL_TO_TYPE)
+
     processed = 0
-    suggested = 0
+    cache_hits = 0
     deferred = 0
+    scanned = 0
+    suggested = 0
+    windows = []
 
-    for row in audit:
-        if row["status"] != "unclassified":
-            continue
+    log.info("[GLINER] mode=%s model=%s limit=%s", mode, model_id, limit,)
 
-        if "chunk_id" not in row:
-            continue
-
-        result = conn.execute(
-            """
-            SELECT substr(text, 1, ?)
-            FROM chunks
-            WHERE chunk_id = ?
-              AND is_active = 1
-            """,
-            (max_chars, row["chunk_id"])).fetchone()
-
-        if not result or not result[0]:
-            continue
-
-        text = str(result[0])
-        candidate_key = row["candidate_key"]
-        cache_key = gliner_cache_key(model_id=model_id, candidate_key=candidate_key, text=text, threshold=threshold, cache_version=cache_version,)
+    for row in iter_gliner_candidates(conn, audit, mode):
+        scanned += 1
+        text = str(row["text"])[:max_chars]
+        candidate_key = entity_key(row["title"] or "")
+        cache_key = gliner_cache_key(model_id=model_id, candidate_key=f"{mode}:{candidate_key}", text=text, threshold=threshold, cache_version=cache_version,)
         cached = conn.execute(
             """
             SELECT suggestions
@@ -469,7 +652,6 @@ def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> No
                     raise RuntimeError("[GLINER] CUDA unavailable")
 
                 log.info("[GLINER] Loading model=%s device=%s", model_id, device,)
-
                 model = GLiNER.from_pretrained(model_id)
                 model.to(device)
                 model.eval()
@@ -479,19 +661,28 @@ def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> No
 
             suggestions = []
             for prediction in predictions:
-                label = prediction["label"]
                 name = prediction["text"].strip()
-
+                label = prediction["label"]
+                score = float(prediction["score"])
                 if label not in GLINER_LABEL_TO_TYPE:
                     continue
 
-                if entity_key(name) != candidate_key:
+                key = entity_key(name)
+                if not key or len(key) < 2:
+                    continue
+
+                if score < threshold:
+                    continue
+
+                if mode != "discovery" and key != candidate_key:
                     continue
 
                 suggestions.append({
                     "text": name,
                     "type": GLINER_LABEL_TO_TYPE[label],
-                    "score": float(prediction["score"]),
+                    "score": score,
+                    "start": int(prediction["start"]),
+                    "end": int(prediction["end"]),
                 })
 
             conn.execute(
@@ -503,21 +694,128 @@ def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> No
                     suggestions
                 )
                 VALUES (?, ?, ?, ?)
-                """, (cache_key, model_id, candidate_key, json.dumps(suggestions, ensure_ascii=False),),)
+                """,
+                (cache_key, model_id, candidate_key, json.dumps(suggestions, ensure_ascii=False,),),)
 
             conn.commit()
             processed += 1
-
             if processed % 100 == 0:
-                log.info("[GLINER] processed=%d cached=%d", processed, cache_hits,)
-
-        row["gliner_model"] = model_id
-        row["suggestions"] = suggestions
+                log.info("[GLINER] scanned=%d new=%d cached=%d suggested=%d", scanned, processed, cache_hits, suggested,)
 
         if suggestions:
-            suggested += 1
+            suggested += len(suggestions)
+            windows.append({
+                "status": "gliner_window",
+                "doc_id": row["doc_id"],
+                "chunk_id": row["chunk_id"],
+                "name": row["title"],
+                "url": row.get("url"),
+                "candidate_key": candidate_key,
+                "gliner_model": model_id,
+                "suggestions": suggestions,
+            })
 
-    log.info("[GLINER] completed new=%d cached=%d suggested=%d deferred=%d", processed, cache_hits, suggested, deferred,)
+    audit.extend(windows)
+    log.info("[GLINER] completed scanned=%d new=%d cached=%d suggested=%d deferred=%d", scanned, processed, cache_hits, suggested, deferred,)
+    if scanned == 0:
+        log.warning("[GLINER] No candidates found for mode=%s", mode,)
+
+    return {
+        "enabled": True,
+        "mode": mode,
+        "scanned": scanned,
+        "processed": processed,
+        "cached": cache_hits,
+        "suggested": suggested,
+        "deferred": deferred,
+    }
+
+def apply_discovery(catalog: dict, audit: list[dict], opts: dict) -> int:
+    support = int(opts.get("min_documents", 3))
+    min_length = int(opts.get("min_name_length", 4))
+    auto_promote = bool(opts.get("auto_promote", False))
+    if support < 2:
+        raise ValueError("min_documents must be at least 2")
+
+    known = set(catalog)
+    blocked = set()
+    titles = {}
+
+    for entity in catalog.values():
+        known.update(entity_key(alias) for alias in entity.get("aliases", []))
+
+    votes = defaultdict(lambda: defaultdict(set))
+    forms = defaultdict(set)
+    for row in audit:
+        status = row["status"]
+        key = (row.get("candidate_key") or entity_key(row.get("name", "")))
+        if status in {"ambiguous_name", "ambiguous_type", "review_title", "ambiguous_name_claim", "review_name",}:
+            blocked.add(key)
+
+        if status in {"ambiguous_alias", "canonical_collision",}:
+            blocked.add(row["alias_key"])
+
+        if status == "unclassified" and "doc_id" in row:
+            titles[key] = row["name"]
+
+        if status != "gliner_window":
+            continue
+
+        for prediction in row["suggestions"]:
+            name = prediction["text"]
+            entity_type = prediction["type"]
+            prediction_key = entity_key(name)
+            if not prediction_key:
+                continue
+
+            forms[prediction_key].add(name)
+            votes[prediction_key][entity_type].add(row["doc_id"])
+
+    added = 0
+    reviewed = 0
+    for key, by_type in sorted(votes.items()):
+        if key in known:
+            continue
+
+        entity_type, docs = max(by_type.items(), key=lambda item: len(item[1]),)
+        name = titles.get(key)
+        accepted = (
+            auto_promote
+            and bool(name)
+            and key not in blocked
+            and len(by_type) == 1
+            and len(docs) >= support
+            and entity_type in ALLOWED_ENTITY_TYPE_SET
+            and len(key) >= min_length
+            and name[0].isupper()
+            and "/" not in name
+            and ":" not in name
+        )
+
+        if accepted:
+            catalog[key] = {
+                "name": name,
+                "type": entity_type,
+                "aliases": [],
+            }
+            added += 1
+            status = "gliner_added"
+        else:
+            reviewed += 1
+            status = "gliner_review"
+
+        audit.append({
+            "status": status,
+            "candidate_key": key,
+            "name": name or sorted(forms[key])[0],
+            "type": entity_type,
+            "forms": sorted(forms[key]),
+            "votes": {kind: len(ids) for kind, ids in by_type.items()},
+            "doc_ids": sorted(docs)[:5],
+        })
+
+    log.info("[GLINER] unique=%d promoted=%d review=%d", len(votes), added, reviewed,)
+    return added
 
 def discover_names(conn: sqlite3.Connection, catalog: dict, audit: list[dict], blocked: set, opts: dict) -> None:
     if not opts.get("enabled", False):
@@ -768,9 +1066,19 @@ def build_entity_catalog(cfg: dict, conn: sqlite3.Connection) -> dict:
         raise RuntimeError("Generated entity catalog is empty")
 
     gliner_cfg = ccfg.get("gliner", {}) or {}
-    suggest_types(conn, audit, gliner_cfg,)
+    gliner_summary = suggest_types(conn, audit, gliner_cfg,)
+    if (gliner_summary.get("enabled") and gliner_summary.get("mode") == "discovery"):
+        if gliner_summary["deferred"] == 0:
+            apply_discovery(catalog, audit, gliner_cfg,)
+        else:
+            log.info("[GLINER] Discovery incomplete. New entity promotion deferred.")
+
     export_audit(audit, audit_path)
-    export_catalog(catalog, output_path)
+    preserve_catalog = (gliner_cfg.get("auto_promote", False) and gliner_summary.get("deferred", 0) > 0 and output_path.exists())
+    if preserve_catalog:
+        log.warning("[CATALOG] Preserving previous catalog until GLiNER discovery completes")
+    else:
+        export_catalog(catalog, output_path)
 
     distribution = Counter(entity["type"] for entity in catalog.values())
     statuses = Counter(row["status"] for row in audit)

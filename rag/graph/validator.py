@@ -36,7 +36,69 @@ QUESTS_AND_EVENTS = {
     "story_chapter", "event", "event_series", "activity",
     "challenge", "trial", "game_mode",
 }
-ELEMENTS = {"element", "elemental_reaction"}
+ELEMENTS = {"element"}
+REACTIONS = {
+    "elemental_reaction",
+}
+REACTION_FAMILIES = {
+    "reaction_family",
+    "reaction_category",
+}
+REACTION_EFFECTS = {
+    "reaction_effect",
+    "reaction_modifier",
+    "reaction_damage",
+    "reaction_trigger",
+    "reaction_conversion",
+    "combat_effect",
+    "field_effect",
+    "passive_effect",
+    "summon",
+    "elemental_construct",
+}
+ELEMENTAL_SYSTEMS = {
+    "elemental_aura",
+    "elemental_application",
+    "elemental_infusion",
+    "elemental_gauge",
+    "elemental_resonance",
+    "elemental_absorption",
+    "elemental_shield",
+}
+COMBAT_SYSTEMS = {
+    "combat_mechanic",
+    "combat_field",
+    "combat_resource",
+    "combat_stack",
+    "combat_state",
+    "special_mechanic",
+    "resource_meter",
+    "stance",
+    "transformation_state",
+    "regional_mechanic",
+    "gameplay_system",
+    "progression_system",
+    "reaction_requirement",
+}
+DAMAGE_TYPES = {
+    "damage_type",
+    "reaction_damage",
+    "damage_instance",
+    "damage_multiplier",
+    "damage_modifier",
+    "damage_conversion",
+    "damage_bonus",
+    "damage_reduction",
+    "damage_absorption",
+}
+RESOURCES = {
+    "combat_resource",
+    "resource_meter",
+    "combat_stack",
+    "elemental_particle",
+    "elemental_orb",
+    "elemental_core",
+}
 ABILITIES = {
     "talent", "skill", "ability", "constellation", "ascension",
     "stat", "buff", "debuff", "attack", "status_effect",
@@ -44,6 +106,21 @@ ABILITIES = {
     "elemental_skill", "elemental_burst", "passive_talent",
     "normal_attack", "charged_attack", "plunging_attack",
 }
+COMBAT_SOURCES = (
+    PERSONS
+    | ABILITIES
+    | REACTIONS
+    | REACTION_EFFECTS
+    | COMBAT_SYSTEMS
+    | WEAPONS_AND_GEAR
+    | {
+        "enemy",
+        "boss",
+        "monster",
+        "summon",
+        "elemental_construct",
+    }
+)
 HISTORICAL = {
     "historical_event", "war", "battle", "incident",
     "era", "period", "dynasty", "civilization",
@@ -209,6 +286,183 @@ RELATION_CONSTRAINTS: dict[str, tuple[set[str], set[str]]] = {
     "HAS_VISION":              (PERSONS, {"vision"}),
     "HAS_DELUSION":            (PERSONS, {"delusion"}),
     "HAS_GNOSIS":              (PERSONS, {"gnosis"}),
+
+    # Elemental reactions
+    "BELONGS_TO_REACTION_FAMILY": (
+        REACTIONS,
+        REACTION_FAMILIES,
+    ),
+
+    "REACTION_VARIANT_OF": (
+        REACTIONS,
+        REACTIONS,
+    ),
+
+    "REQUIRES_ELEMENT": (
+        REACTIONS | COMBAT_SYSTEMS,
+        ELEMENTS,
+    ),
+
+    "REQUIRES_AURA": (
+        REACTIONS | ABILITIES,
+        ELEMENTS | {"elemental_aura"},
+    ),
+
+    "TRIGGERED_BY_ELEMENT": (
+        REACTIONS,
+        ELEMENTS,
+    ),
+
+    "ENABLES_REACTION": (
+        COMBAT_SOURCES,
+        REACTIONS | REACTION_FAMILIES,
+    ),
+
+    "DISABLES_REACTION": (
+        COMBAT_SOURCES,
+        REACTIONS | REACTION_FAMILIES,
+    ),
+
+    "TRIGGERS_REACTION": (
+        COMBAT_SOURCES,
+        REACTIONS,
+    ),
+
+    "CONVERTS_REACTION": (
+        REACTIONS,
+        REACTIONS,
+    ),
+
+    "ENHANCES_REACTION": (
+        COMBAT_SOURCES,
+        REACTIONS | REACTION_FAMILIES,
+    ),
+
+    "MODIFIES_REACTION": (
+        COMBAT_SOURCES,
+        REACTIONS | REACTION_FAMILIES,
+    ),
+
+    "GENERATES_EFFECT": (
+        COMBAT_SOURCES,
+        REACTION_EFFECTS | COMBAT_SYSTEMS,
+    ),
+
+    "GENERATES_FIELD": (
+        COMBAT_SOURCES,
+        {"combat_field", "field_effect"},
+    ),
+
+    "GENERATES_CORE": (
+        COMBAT_SOURCES,
+        {"elemental_core"},
+    ),
+
+    "CONSUMES_AURA": (
+        COMBAT_SOURCES,
+        ELEMENTS | {"elemental_aura"},
+    ),
+
+    "APPLIES_AURA": (
+        COMBAT_SOURCES,
+        ELEMENTS | {"elemental_aura"},
+    ),
+
+    # Combat mechanics
+    "DEALS_DAMAGE_TYPE": (
+        COMBAT_SOURCES,
+        DAMAGE_TYPES,
+    ),
+
+    "SCALES_WITH": (
+        COMBAT_SOURCES | DAMAGE_TYPES,
+        {"stat"} | RESOURCES,
+    ),
+
+    "INCREASES_DAMAGE": (
+        COMBAT_SOURCES,
+        DAMAGE_TYPES | ABILITIES | REACTIONS,
+    ),
+
+    "REDUCES_DAMAGE": (
+        COMBAT_SOURCES,
+        DAMAGE_TYPES | ABILITIES,
+    ),
+
+    "REDUCES_RESISTANCE": (
+        COMBAT_SOURCES,
+        ELEMENTS | {"stat", "resistance_reduction"},
+    ),
+
+    "REDUCES_DEFENSE": (
+        COMBAT_SOURCES,
+        {"stat", "defense_reduction"},
+    ),
+
+    "GRANTS_BUFF": (
+        COMBAT_SOURCES,
+        {"buff"} | REACTION_EFFECTS,
+    ),
+
+    "APPLIES_DEBUFF": (
+        COMBAT_SOURCES,
+        {"debuff", "status_effect"},
+    ),
+
+    "GENERATES_ENERGY": (
+        COMBAT_SOURCES,
+        RESOURCES | {"energy_generation"},
+    ),
+
+    "CONSUMES_RESOURCE": (
+        COMBAT_SOURCES,
+        RESOURCES,
+    ),
+
+    "GENERATES_RESOURCE": (
+        COMBAT_SOURCES,
+        RESOURCES,
+    ),
+
+    "GRANTS_STACK": (
+        COMBAT_SOURCES,
+        {"combat_stack"},
+    ),
+
+    "CONSUMES_STACK": (
+        COMBAT_SOURCES,
+        {"combat_stack"},
+    ),
+
+    "CREATES_SHIELD": (
+        COMBAT_SOURCES,
+        {"shield_effect", "elemental_shield"},
+    ),
+
+    "SUMMONS": (
+        COMBAT_SOURCES,
+        {"summon", "creature", "elemental_construct"},
+    ),
+
+    "ENHANCES_SKILL": (
+        COMBAT_SOURCES,
+        {"skill", "elemental_skill"},
+    ),
+
+    "ENHANCES_BURST": (
+        COMBAT_SOURCES,
+        {"elemental_burst"},
+    ),
+
+    "REQUIRES_MECHANIC": (
+        COMBAT_SOURCES,
+        COMBAT_SYSTEMS | ELEMENTAL_SYSTEMS,
+    ),
+
+    "ENABLES_MECHANIC": (
+        COMBAT_SOURCES,
+        COMBAT_SYSTEMS | ELEMENTAL_SYSTEMS,
+    ),
 
     # ── Quest / event ────────────────────────────────────────────────
     "PARTICIPATED_IN":   (PERSONS | ORGS, QUESTS_AND_EVENTS | HISTORICAL),
