@@ -17,7 +17,7 @@ from .ontology import ALLOWED_RELATION_TYPE_SET
 from .entity_catalog import catalog_path
 from .prefilter import cheap_graph_filter
 from .wiki_metadata import sync_wiki_metadata
-from core.db import get_pipeline_meta, set_pipeline_meta, prepare_npmi_temp
+from core.db import get_pipeline_meta, set_pipeline_meta
 
 log = logging.getLogger(__name__)
 
@@ -382,42 +382,6 @@ def delete_graph_chunks(client, chunk_ids:list[int]) -> None:
         DETACH DELETE c
     """,
         chunk_ids=[int(chunk_id) for chunk_id in chunk_ids])
-
-def ensure_pipeline_meta_table(conn:sqlite3.Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS pipeline_meta (
-            namespace TEXT NOT NULL,
-            key TEXT NOT NULL,
-            value TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            PRIMARY KEY(namespace,key)
-        )
-    """)
-    conn.commit()
-
-def get_pipeline_meta(conn: sqlite3.Connection, namespace: str, key: str) -> str | None:
-    row=conn.execute("""
-        SELECT value
-        FROM pipeline_meta
-        WHERE namespace=? AND key=?
-    """,(namespace, key)).fetchone()
-
-    if row is None:
-        return None
-    return str(row["value"])
-
-def set_pipeline_meta(conn: sqlite3.Connection, namespace: str, key: str, value: str) -> None:
-    conn.execute("""
-        INSERT INTO pipeline_meta(
-            namespace,key,value,updated_at
-        )
-        VALUES(
-            ?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now')
-        )
-        ON CONFLICT(namespace,key) DO UPDATE SET
-            value=excluded.value,
-            updated_at=excluded.updated_at
-    """,(namespace, key, value))
 
 def sync_reaction_rules(cfg: dict, client) -> None:
     opts = (cfg.get("neo4j", {}).get("reaction_rules", {})) or {}
@@ -793,15 +757,15 @@ def update_npmi_counts(conn: sqlite3.Connection, windows, max_entities: int) -> 
     if max_entities < 2:
         raise ValueError("max_entities must be >= 2")
 
-    prepare_npmi_temp(conn)
     added = 0
     removed = 0
     skipped = 0
+    
     with conn:
         conn.execute("BEGIN")
+        conn.execute("DELETE FROM temp.npmi_incoming")
         for chunk_id, entities in windows:
             keys = sorted(set(entities))
-
             if len(keys) > max_entities:
                 skipped += 1
                 continue

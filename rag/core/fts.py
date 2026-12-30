@@ -1,6 +1,8 @@
 import sqlite3
 import logging
 
+from core.db import prepare_fts_temp
+
 log = logging.getLogger(__name__)
 
 def rebuild_chunks_fts(conn: sqlite3.Connection) -> dict:
@@ -63,11 +65,6 @@ def sync_dirty_chunks_fts(conn: sqlite3.Connection, batch_size: int=500) -> dict
 
     if batch_size <= 0:
         raise ValueError(f"batch_size must be positive, got {batch_size}")
-    
-    cur.execute("""
-        CREATE TEMP TABLE IF NOT EXISTS temp_fts_dirty_docs (
-            doc_id INTEGER PRIMARY KEY)
-    """)
 
     while True:
         cur.execute("BEGIN IMMEDIATE")

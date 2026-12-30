@@ -19,7 +19,7 @@ import hashlib
 
 from utils.io import write_json_atomic
 from utils.hashing import sha256_text
-from .db import connect
+from .db import connect, connect_splade_cache
 from .paths import resolve_db_path, resolve_splade_dir, resolve_cache_folder
 
 log = logging.getLogger(__name__)
@@ -252,7 +252,7 @@ def build_splade_from_sqlite(cfg: dict, *, overwrite: bool = False, limit: int |
     }
 
     encode = (encode_documents_to_csr if matrix_method == "csr" else encode_documents_to_csc)
-    with (FileLock(str(splade_dir / "build.lock"), timeout=0), closing(connect(str(db_path))) as conn, closing(sqlite3.connect(splade_dir / "vectors.sqlite3")) as cache):
+    with (FileLock(str(splade_dir / "build.lock"), timeout=0), closing(connect(str(db_path))) as conn, closing(connect_splade_cache(splade_dir / "vectors.sqlite3")) as cache):
         previous = splade_dir / "current.old"
         if previous.exists() and not current_dir.exists():
             log.warning("[SPLADE] Recovering previous index")

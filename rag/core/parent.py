@@ -18,7 +18,6 @@ def mark_parent_dirty_doc(conn: sqlite3.Connection, doc_id: int, reason: str = "
         (int(doc_id), reason),
     )
 
-
 def mark_all_active_docs_parent_dirty(conn: sqlite3.Connection, reason: str = "initial_parent_build") -> int:
     cur = conn.cursor()
     cur.execute("""
@@ -62,22 +61,29 @@ def rebuild_parent_for_doc(cur: sqlite3.Cursor, doc_id: int, *, children_per_par
     if active_count == 0:
         return 0, 0
 
-    cur.execute("DROP TABLE IF EXISTS temp_parent_doc_chunks")
-    cur.execute(
-        """
-        CREATE TEMP TABLE temp_parent_doc_chunks AS
+    if children_per_parent <= 0:
+        raise ValueError("children_per_parent must be positive")
+
+    cur.execute("DELETE FROM temp.temp_parent_doc_chunks")
+
+    cur.execute("""
+        INSERT INTO temp_parent_doc_chunks(
+            chunk_id,
+            doc_id,
+            chunk_index,
+            parent_index
+        )
         SELECT
             c.chunk_id,
             c.doc_id,
             c.chunk_index,
-            CAST(c.chunk_index / ? AS INTEGER) AS parent_index
+            CAST(c.chunk_index / ? AS INTEGER)
         FROM chunks c
         JOIN docs d ON d.doc_id = c.doc_id
         WHERE c.doc_id = ?
-          AND c.is_active = 1
-          AND COALESCE(d.status, 1) = 1
-        """,
-        (children_per_parent, doc_id))
+        AND c.is_active = 1
+        AND COALESCE(d.status, 1) = 1
+    """, (children_per_parent, doc_id))
 
     cur.execute(
         """
@@ -114,7 +120,7 @@ def rebuild_parent_for_doc(cur: sqlite3.Cursor, doc_id: int, *, children_per_par
     )
     maps_inserted = int(cur.rowcount or 0)
 
-    cur.execute("DROP TABLE IF EXISTS temp_parent_doc_chunks")
+    cur.execute("DELETE FROM temp.temp_parent_doc_chunks")
     log.info("[PARENT] parents_inserted: %d, maps_inserted: %d", parents_inserted, maps_inserted)
 
     return parents_inserted, maps_inserted
@@ -180,19 +186,27 @@ def rebuild_parent_map(conn: sqlite3.Connection, *, children_per_parent: int= 4)
     try:
         cur.execute("DELETE FROM chunk_parent_map")
         cur.execute("DELETE FROM chunk_parents")
+        if children_per_parent <= 0:
+            raise ValueError("children_per_parent must be positive")
 
-        cur.execute("DROP TABLE IF EXISTS temp_parent_active")
+        cur.execute("DELETE FROM temp.temp_parent_active")
+
         cur.execute("""
-        CREATE TEMP TABLE temp_parent_active AS
-        SELECT
-            c.chunk_id,
-            c.doc_id,
-            c.chunk_index,
-            CAST(c.chunk_index / ? AS INTEGER) AS parent_index
-        FROM chunks c
-        JOIN docs d ON d.doc_id = c.doc_id
-        WHERE c.is_active = 1
-        AND COALESCE(d.status, 1) = 1
+            INSERT INTO temp_parent_active(
+                chunk_id,
+                doc_id,
+                chunk_index,
+                parent_index
+            )
+            SELECT
+                c.chunk_id,
+                c.doc_id,
+                c.chunk_index,
+                CAST(c.chunk_index / ? AS INTEGER)
+            FROM chunks c
+            JOIN docs d ON d.doc_id = c.doc_id
+            WHERE c.is_active = 1
+            AND COALESCE(d.status, 1) = 1
         """, (children_per_parent,))
 
         cur.execute("""
@@ -228,7 +242,7 @@ def rebuild_parent_map(conn: sqlite3.Connection, *, children_per_parent: int= 4)
 
         map_count = int(cur.rowcount or 0)
 
-        cur.execute("DROP TABLE IF EXISTS temp_parent_active")
+        cur.execute("DELETE FROM temp.temp_parent_active")
         conn.commit()
 
         log.info("[PARENT] Rebuild parent map parents=%d, mapped_chunks=%d, children_per_parents=%d", parent_count, map_count, children_per_parent)

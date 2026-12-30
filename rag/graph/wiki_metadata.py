@@ -165,44 +165,6 @@ def extract_infobox(html: str) -> list[dict]:
 
     return fields
 
-def ensure_wiki_metadata_tables(conn: sqlite3.Connection) -> None:
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS wiki_metadata (
-            source TEXT NOT NULL,
-            page_id INTEGER NOT NULL,
-            title TEXT NOT NULL,
-            revision_id INTEGER NOT NULL,
-            snapshot_hash TEXT NOT NULL,
-            metadata_json TEXT NOT NULL,
-            checked_at INTEGER NOT NULL,
-
-            PRIMARY KEY(source, page_id)
-        )
-    """)
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS wiki_metadata_history (
-            source TEXT NOT NULL,
-            page_id INTEGER NOT NULL,
-            revision_id INTEGER NOT NULL,
-            snapshot_hash TEXT NOT NULL,
-            metadata_json TEXT NOT NULL,
-            observed_at INTEGER NOT NULL,
-
-            PRIMARY KEY(
-                source,
-                page_id,
-                revision_id,
-                snapshot_hash
-            )
-        )
-    """)
-
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_wiki_metadata_title
-        ON wiki_metadata(source, title)
-    """)
-
 def save_metadata_snapshot(conn: sqlite3.Connection, source: str, metadata: dict) -> str:
     raw = json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"),)
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -346,7 +308,6 @@ def sync_wiki_metadata(cfg: dict, conn: sqlite3.Connection, client) -> None:
     if ttl < 0 or (limit is not None and limit < 1):
         raise ValueError("Invalid Wiki metadata configuration")
 
-    ensure_wiki_metadata_tables(conn)
     limiter = SharedRateLimiter(float(source_cfg.get("rate_limit_s", 2.0)))
     titles = opts.get("titles", [])
     if not titles:
