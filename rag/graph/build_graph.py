@@ -6,6 +6,9 @@ import spacy
 
 from pathlib import Path
 from filelock import FileLock
+from collections import Counter
+from itertools import combinations
+from math import log as ln
 
 from .utils_graph import entity_key
 from .extractor import GraphExtractor, extract_graph_from_chunk
@@ -425,6 +428,14 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
         conn.commit()
         try:
             _sync_graph(cfg, conn, client, limit, force, prune,)
+            ncfg = cfg.get("neo4j", {}) or {}
+            npmi_cfg = ncfg.get("npmi", {}) or {}
+            if npmi_cfg.get("enabled", False):
+                if limit is not None:
+                    log.info("[NPMI] Skipping limited graph run")
+                elif not prune:
+                    log.warning("[NPMI] Skipping because pruning is disabled")
+                
         except BaseException as exc:
             conn.rollback()
             status = ("interrupted" if isinstance(exc, KeyboardInterrupt) else "failed")
@@ -624,6 +635,120 @@ def iter_neo4j_chunk_id_batches(client, batch_size: int=1000):
         yield chunk_ids
         after_chunk_id=chunk_ids[-1]
 
+def iter_entity_windows(client, batch_size: int = 500):
+    for chunk_ids in iter_neo4j_chunk_id_batches(client, batch_size,):
+        rows = client.query("""
+            UNWIND $chunk_ids AS chunk_id
+
+            MATCH (c:Chunk {chunk_id: chunk_id})
+            WHERE c.source = 'genshin_wiki'
+
+            OPTIONAL MATCH (e:Entity)-[:MENTIONED_IN]->(c)
+
+            RETURN
+                c.chunk_id AS chunk_id,
+                collect(DISTINCT e.key) AS entities
+            ORDER BY chunk_id
+        """, chunk_ids=chunk_ids)
+
+        for row in rows:
+            yield row["entities"]
+
+def score_pairs(windows, opts: dict) -> list[dict]:
+    minimum = int(opts.get("min_support", 5))
+    threshold = float(opts.get("min_npmi", 0.35))
+    cap = int(opts.get("max_entities", 20))
+    max_edges = int(opts.get("max_edges", 10000))
+
+    if minimum < 1 or cap < 2 or max_edges < 1:
+        raise ValueError("Invalid NPMI configuration")
+
+    if not 0 <= threshold <= 1:
+        raise ValueError("Invalid NPMI threshold")
+
+    singles = Counter()
+    pairs = Counter()
+
+    n = 0
+    skipped = 0
+
+    for window in windows:
+        keys = sorted(set(window))
+        if len(keys) > cap:
+            skipped += 1
+            continue
+
+        n += 1
+        singles.update(keys)
+        pairs.update(combinations(keys, 2))
+
+    if not n:
+        raise RuntimeError("[NPMI] No eligible windows")
+
+    log.info("[NPMI] windows=%d entities=%d pairs=%d skipped=%d", n, len(singles), len(pairs), skipped,)
+    edges = []
+    for (a, b), ab in pairs.items():
+        if ab < minimum:
+            continue
+
+        # Undefined normalization when P(A,B) = 1.
+        if ab == n:
+            continue
+
+        score = (ln(ab * n / (singles[a] * singles[b])) / ln(n / ab))
+        if score < threshold:
+            continue
+
+        edges.append({
+            "a": a,
+            "b": b,
+            "support": ab,
+            "npmi": score,
+            "windows": n,
+        })
+
+    edges.sort(key=lambda edge: (-edge["npmi"], -edge["support"], edge["a"], edge["b"],))
+    log.info("[NPMI] qualified=%d retained=%d", len(edges), min(len(edges), max_edges),)
+    return edges[:max_edges]
+
+def sync_npmi(client, opts: dict) -> None:
+    if not opts.get("enabled", False):
+        return
+
+    batch_size = int(opts.get("batch_size", 500))
+    if batch_size < 1:
+        raise ValueError("Invalid NPMI batch size")
+
+    log.info("[NPMI] Starting association calculation")
+    windows = iter_entity_windows(client, batch_size=batch_size,)
+    edges = score_pairs(windows, opts)
+    client.query("""
+        CALL () {
+            MATCH (:Entity)-[r:CO_OCCURS_WITH]->(:Entity)
+            WHERE r.method = 'npmi'
+              AND r.source = 'genshin_wiki'
+            DELETE r
+        }
+
+        WITH 1 AS dummy
+        UNWIND $edges AS edge
+
+        MATCH (a:Entity {key: edge.a})
+        MATCH (b:Entity {key: edge.b})
+
+        MERGE (a)-[r:CO_OCCURS_WITH {
+            method: 'npmi',
+            source: 'genshin_wiki'
+        }]->(b)
+
+        SET r.npmi = edge.npmi,
+            r.support = edge.support,
+            r.windows = edge.windows,
+            r.updated_at = datetime()
+    """, edges=edges)
+
+    log.info("[NPMI] Stored associations=%d", len(edges),)
+
 def prune_stale_graph_chunks(conn: sqlite3.Connection, client, *, batch_size: int=1000) -> int:
     removed=0
     for graph_chunk_ids in iter_neo4j_chunk_id_batches(client, batch_size):
@@ -656,5 +781,19 @@ def prune_graph_orphans(client) -> None:
         AND NOT EXISTS {
             MATCH (e)-[:RELATION]-(:Entity)
         }
+
+        OPTIONAL MATCH (e)-[r:CO_OCCURS_WITH]-()
+        WHERE r.method = 'npmi'
+          AND r.source = 'genshin_wiki'
+
+        WITH e, collect(DISTINCT r) AS associations
+
+        FOREACH (r IN associations | DELETE r)
+
+        WITH DISTINCT e
+        WHERE NOT EXISTS {
+            MATCH (e)--()
+        }
+
         DELETE e
     """)

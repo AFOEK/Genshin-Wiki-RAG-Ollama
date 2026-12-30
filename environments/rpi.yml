@@ -115,6 +115,9 @@ dependencies:
       # Vector quantization
       - turbovec
 
+      #NLP
+      - gliner
+
       # Quantum computing
       - pennylane==0.45.1
       - pennylane-lightning

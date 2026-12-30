@@ -105,6 +105,22 @@ neo4j:
   entity_catalog:
     auto_build: true
 
+    gliner:
+      enabled: true
+      model: urchade/gliner_small-v2.1
+      device: cuda
+      threshold: 0.80
+      limit: 100
+      max_chars: 1200
+
+    npmi:
+      enabled: true
+      min_support: 5
+      min_npmi: 0.35
+      max_entities: 35
+      batch_size: 500
+      max_edges: 10000
+
   candidate_k: 200
   max_hops: 2
   rrf_weight: 0.75

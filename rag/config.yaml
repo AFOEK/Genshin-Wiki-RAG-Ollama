@@ -91,6 +91,22 @@ neo4j:
     fandom_categories:
       enabled: true
 
+    gliner:
+      enabled: true
+      model: urchade/gliner_small-v2.1
+      device: auto
+      threshold: 0.8
+      limit: none
+      max_chars: 1200
+
+  npmi:
+    enabled: true
+    min_support: 5
+    min_npmi: 0.35
+    max_entities: 35
+    batch_size: 500
+    max_edges: 10000
+
   prefilter:
     enabled: false
     min_score: 2

@@ -6,10 +6,12 @@ import time
 import yaml
 import hashlib
 import requests
+import torch
 
 from collections import defaultdict, Counter
 from pathlib import Path
 from datetime import datetime, timezone
+from gliner import GLiNER
 
 from .utils_graph import entity_key
 from .ontology import ALLOWED_ENTITY_TYPE_SET
@@ -45,6 +47,21 @@ FANDOM_CATEGORY_TO_TYPE: list[tuple[str, str]] = [
     ("NPCs", "npc"),
     ("Characters", "character"),
 ]
+
+GLINER_LABEL_TO_TYPE = {
+    "fictional character": "character",
+    "organization": "organization",
+    "location": "location",
+    "city": "city",
+    "weapon": "weapon",
+    "artifact": "artifact",
+    "quest": "quest",
+    "event": "event",
+    "monster": "monster",
+    "book": "book",
+    "food": "food",
+    "material": "material",
+}
 
 ENTITY_TYPE_PATTERNS = {
     "playable_character":
@@ -328,6 +345,96 @@ def load_seed_catalog(path: Path) -> dict:
 
     return catalog
 
+def suggest_types(conn: sqlite3.Connection, audit: list[dict], opts: dict) -> None:
+    if not opts.get("enabled", False):
+        return
+
+    model_id = opts.get("model", "urchade/gliner_small-v2.1",)
+    device = str(opts.get("device", "cpu")).lower()
+    threshold = float(opts.get("threshold", 0.80))
+    limit = int(opts.get("limit", 100))
+    max_chars = int(opts.get("max_chars", 1200))
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError("[GLINER] CUDA is unavailable")
+
+    if limit < 1 or max_chars < 1:
+        raise ValueError("Invalid GLiNER limit or max_chars")
+
+    if not 0 <= threshold <= 1:
+        raise ValueError("Invalid GLiNER threshold")
+
+    invalid_types = (set(GLINER_LABEL_TO_TYPE.values()) - ALLOWED_ENTITY_TYPE_SET)
+    if invalid_types:
+        raise ValueError(f"Invalid GLiNER ontology types: {invalid_types}")
+
+    candidates = [row for row in audit if row["status"] == "unclassified" and "chunk_id" in row]
+    if not candidates:
+        log.info("[GLINER] No unclassified candidates")
+        return
+
+    log.info("[GLINER] model=%s device=%s candidates=%d limit=%d", model_id, device, len(candidates), limit,)
+
+    model = GLiNER.from_pretrained(model_id)
+    model.to(device)
+    model.eval()
+
+    labels = list(GLINER_LABEL_TO_TYPE)
+    processed = 0
+    suggested = 0
+
+    for row in candidates:
+        result = conn.execute(
+            """
+            SELECT substr(text, 1, ?)
+            FROM chunks
+            WHERE chunk_id = ?
+              AND is_active = 1
+            """,
+            (max_chars, row["chunk_id"]),
+        ).fetchone()
+
+        if not result or not result[0]:
+            continue
+
+        text = str(result[0])
+
+        with torch.inference_mode():
+            predictions = model.predict_entities(text, labels, threshold=threshold,)
+
+        suggestions = []
+        for prediction in predictions:
+            label = prediction["label"]
+            name = prediction["text"].strip()
+
+            if label not in GLINER_LABEL_TO_TYPE:
+                continue
+
+            if entity_key(name) != row["candidate_key"]:
+                continue
+
+            suggestions.append({
+                "text": name,
+                "type": GLINER_LABEL_TO_TYPE[label],
+                "score": float(prediction["score"]),
+            })
+
+        row["gliner_model"] = model_id
+        row["suggestions"] = suggestions
+        processed += 1
+        if suggestions:
+            suggested += 1
+
+        if processed % 100 == 0:
+            log.info("[GLINER] processed=%d suggested=%d", processed, suggested,)
+
+        if processed >= limit:
+            break
+
+    log.info("[GLINER] completed processed=%d suggested=%d", processed, suggested,)
+
 def generate_catalog(conn, seed_catalog, *, fandom_api: str | None = None, category_cache_ttl_hours: float = 170.0):
     catalog = {key: dict(row) for key, row in seed_catalog.items()}
     audit = []
@@ -472,8 +579,11 @@ def build_entity_catalog(cfg: dict, conn: sqlite3.Connection) -> dict:
     if not catalog:
         raise RuntimeError("Generated entity catalog is empty")
 
+    gliner_cfg = ccfg.get("gliner", {}) or {}
+    suggest_types(conn, audit, gliner_cfg,)
     export_audit(audit, audit_path)
     export_catalog(catalog, output_path)
+
     distribution = Counter(entity["type"] for entity in catalog.values())
     statuses = Counter(row["status"] for row in audit)
     summary = {
