@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
+
 from .nlp import create_nlp
 from .entity_catalog import catalog_path, install_catalog
-from .relation_rules import lexical_candidates, dependency_candidates, dependency_candidates
-from .validator import valid_relation
+from .relation_rules import lexical_candidates, dependency_candidates
+from .validator import valid_relation, PERSONS
 
 class GraphExtractor:
     def __init__(self, cfg: dict):
@@ -31,8 +33,51 @@ class GraphExtractor:
                 entites[key] = self.catalog[key]
 
         for sent in doc.sents:
+            if "?" in sent.text:
+                continue
+
+            if any(
+                token.dep_ == "neg"
+                or token.lower_ in {
+                    "no",
+                    "not",
+                    "never",
+                    "n't",
+                    "neither",
+                    "nor",
+                    "may",
+                    "might",
+                    "could",
+                    "if",
+                    "allegedly",
+                    "reportedly",
+                }
+                for token in sent
+            ):
+                continue
+
             candidates = list(lexical_candidates(sent))
-            if self.method == "hybrid_nlp":
+            if len(sent.ents) == 2:
+                source, target = sent.ents
+                left = entites.get(source.ent_id_, {})
+                right = entites.get(target.ent_id_, {})
+
+                if (left.get("type") in PERSONS and source.start == sent.start):
+                    gap = doc.text[source.end_char:target.start_char].strip().lower()
+                    tail = doc.text[target.end_char:sent.end_char].strip().lower().rstrip(".!")
+                    relation = None
+                    if right.get("type") == "element":
+                        if (gap in {"uses", "wields", "controls"} and not tail) or (
+                            re.fullmatch(r"is (?:a|an)(?: playable)?", gap,) and tail in {"character", "user"}):
+                            relation = "USES_ELEMENT"
+                    elif right.get("type") == "weapon_type":
+                        if (re.fullmatch(r"(?:uses|wields)(?: a| an| the)?", gap,) and not tail):
+                            relation = "USES_WEAPON_TYPE"
+
+                    if relation:
+                        candidates = [(source, relation, target, "typed.v1",)]
+
+            if self.method == "hybrid_nlp" and not candidates:
                 candidates.extend(dependency_candidates(sent))
 
             for source, relation, target, rule_id in candidates:

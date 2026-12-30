@@ -89,7 +89,7 @@ neo4j:
     path: entities.generated.yaml
     audit_path: entities.audit.jsonl
     fandom_categories:
-      enable: true
+      enabled: true
 
   prefilter:
     enabled: false

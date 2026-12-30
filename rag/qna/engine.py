@@ -1014,6 +1014,7 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
             "hyde_used": hyde_used,
             "hyde_candidate_count": hyde_signal_count,
             "hyde_selected_count": hyde_selected_count,
+            "hyde_fallback_reason": hyde_fallback_reason,
             "query_expansion_enabled": (query_expansion_enabled),
             "query_expansion_used": bool(expanded_queries),
             "expanded_queries": list(expanded_queries),
@@ -1026,6 +1027,8 @@ def retrieve_question_context_uncached(cfg: dict, question: str, *, retriever_na
             "metric_candidate_doc_ids": metric_candidate_doc_ids,
             "metric_reranked_doc_ids": metric_reranked_doc_ids,
             "metric_context_doc_ids": metric_context_doc_ids,
+            "failed_channels": dict(failed_channels),
+            "disabled_channels": sorted(disabled_channels),
         })
 
 def unique_doc_ids(rows: list[dict]) -> list[int]:

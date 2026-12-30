@@ -87,7 +87,7 @@ def main():
         ap.add_argument("--PARENT_INIT", default="False")
         ap.add_argument("--GRAPH_SYNC", default="False")
         ap.add_argument("--GRAPH_FORCE", default="False")
-        ap.add_argument("--GRAPH_PRUNE", default="True")
+        ap.add_argument("--GRAPH_PRUNE", default=None)
         ap.add_argument("--GRAPH_LIMIT", type=int, default=None)
         ap.add_argument("--FINETUNE_MODE", type=str.lower, choices=["lora", "dvora"], default=None,)
         ap.add_argument("--FINETUNE_EMBED", default="False",)
@@ -115,7 +115,7 @@ def main():
         splade_overwrite = parse_bool(args.SPLADE_OVERWRITE)
         do_graph_sync = parse_bool(args.GRAPH_SYNC)
         graph_force = parse_bool(args.GRAPH_FORCE)
-        graph_prune = parse_bool(args.GRAPH_PRUNE)
+        graph_prune = (parse_bool(args.GRAPH_PRUNE) if args.GRAPH_PRUNE is not None else None)
         do_finetune_embed = parse_bool(args.FINETUNE_EMBED)
         use_finetune_model = parse_bool(args.USE_FINETUNE_MODEL)
 
@@ -491,6 +491,8 @@ def main():
         if do_graph_sync:
             graph_cfg = graph_base_cfg.get("neo4j", {}) or {}
             catalog_cfg = graph_cfg.get("entity_catalog", {}) or {}
+            if graph_prune is None:
+                graph_prune = parse_bool(graph_cfg.get("prune_stale", True))
             if not parse_bool(graph_cfg.get("enabled", False)):
                 log.warning("[GRAPH] GRAPH_SYNC requested but neo4j.enabled=False; skipping")
 

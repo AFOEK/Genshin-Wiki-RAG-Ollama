@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 
 from .utils_graph import entity_key
 from .ontology import ALLOWED_ENTITY_TYPE_SET
-from .entity_catalog import catalog_path
+from .entity_catalog import catalog_path, resolve_aliases
 
 log = logging.getLogger(__name__)
 
@@ -49,7 +49,19 @@ FANDOM_CATEGORY_TO_TYPE: list[tuple[str, str]] = [
 ENTITY_TYPE_PATTERNS = {
     "playable_character":
         r"playable (?:anemo |geo |electro |dendro |hydro |pyro |cryo )?character",
+    
+    "skill":
+        r"elemental skill",
 
+    "talent":
+        r"elemental burst|passive talent|combat talent",
+
+    "constellation":
+        r"constellation",
+
+    "elemental_reaction":
+        r"elemental reaction",
+    
     "npc":
         r"non-playable character|npc",
 
@@ -147,7 +159,9 @@ def _fandom_category_members(api_url: str, category: str, *, session: requests.S
         response = session.get(api_url, params={**params, **cont}, timeout=timeout)
         response.raise_for_status()
         data = response.json()
-        members = data.get("query", {}).get("categorymembers", [])
+        if "error" in data:
+            raise RuntimeError(f"Fandom API error for {category}: {data['error']}")
+        members = data["query"]["categorymembers"]
         for row in members:
             title = str(row.get("title") or "").strip()
             if title:
@@ -155,6 +169,10 @@ def _fandom_category_members(api_url: str, category: str, *, session: requests.S
         cont = data.get("continue") or {}
         if not cont:
             break
+
+    if cont:
+        raise RuntimeError(f"Incomplete category discovery: {category}")
+    
     return titles
 
 def _cache_path(api_url: str) -> Path:
@@ -219,12 +237,11 @@ def discover_from_fandom_categories(api_url: str, *, session: requests.Session |
     results: dict[str, list[str]] = {}
     for category, entity_type in FANDOM_CATEGORY_TO_TYPE:
         try:
-            titles = _fandom_category_members(
-                api_url, category, session=session, timeout=timeout,
-            )
+            titles = _fandom_category_members(api_url, category, session=session, timeout=timeout,)
         except Exception as exc:
-            log.warning("[CATALOG] Fandom category %r failed: %s: %s", category, type(exc).__name__, exc)
-            continue
+            log.error("[CATALOG] Fandom category %r failed: %s: %s", category, type(exc).__name__, exc,)
+            raise
+
         if titles:
             results.setdefault(entity_type, []).extend(titles)
             log.info("[CATALOG] Fandom category=%r type=%s members=%d", category, entity_type, len(titles))
@@ -312,124 +329,81 @@ def load_seed_catalog(path: Path) -> dict:
     return catalog
 
 def generate_catalog(conn, seed_catalog, *, fandom_api: str | None = None, category_cache_ttl_hours: float = 170.0):
-    catalog = dict(seed_catalog)
+    catalog = {key: dict(row) for key, row in seed_catalog.items()}
     audit = []
     candidates = defaultdict(list)
-    reserved_names = {}
-    # Reserve manually verified canonical names and aliases
-    for key, entity in seed_catalog.items():
-        for name in (entity["name"], *entity["aliases"],):
-            alias_key = entity_key(name)
-            if not alias_key:
-                raise ValueError(f"Invalid alias: {name}")
 
-            previous = reserved_names.get(alias_key)
-            if previous is not None and previous != key:
-                raise ValueError(f"Ambiguous seed alias: {name}")
-
-            reserved_names[alias_key] = key
-
-    # Discover candidates
-    for row in iter_entity_candidates(conn):
-        title = str(row["title"] or "").strip()
-        key = entity_key(title)
-        if not key:
-            continue
-
-        entity_type, evidence = classify_entity(title, str(row["text"] or ""),)
-        candidates[key].append({
-            "name": title,
-            "type": entity_type,
-            "doc_id": row["doc_id"],
-            "chunk_id": row["chunk_id"],
-            "url": row["url"],
-            "evidence": evidence,
-        })
-
-    # Resolve and validate candidates
-    for key, rows in sorted(candidates.items()):
-        if key in reserved_names:
-            for row in rows:
-                row["status"] = "covered_by_seed"
-                row["canonical_key"] = reserved_names[key]
-                audit.append(row)
-
-            continue
-
-        if len(rows) != 1:
-            for row in rows:
-                row["status"] = "ambiguous_name"
-                audit.append(row)
-
-            continue
-
-        row = rows[0]
-        name = row["name"]
-        entity_type = row["type"]
-
-        # Subpages and namespace-like titles require review
-        if "/" in name or ":" in name:
-            row["status"] = "review_title"
-            audit.append(row)
-            continue
-
-        if entity_type not in ALLOWED_ENTITY_TYPE_SET:
-            row["status"] = "unclassified"
-            audit.append(row)
-            continue
-
-        catalog[key] = {
-            "name": name,
-            "type": entity_type,
-            "aliases": [],
-        }
-
-        row["status"] = "auto_classified"
-        row["method"] = "lead_definition"
-        audit.append(row)
-
+    # Collect Fandom category evidence.
     if fandom_api:
-        try:
-            category_map = discover_from_fandom_categories(fandom_api, cache_ttl_hours=category_cache_ttl_hours)
-        except Exception as exc:
-            log.warning("[CATALOG] Fandom category discovery failed: %s: %s", type(exc).__name__, exc)
-            category_map = {}
-
-        for entity_type, titles in category_map.items():
-            for title in titles:
+        categories = discover_from_fandom_categories(fandom_api, cache_ttl_hours=category_cache_ttl_hours,)
+        for kind, titles in categories.items():
+            for title in sorted(set(titles)):
                 key = entity_key(title)
                 if not key:
                     continue
 
-                # Seed reservation: never overwrite a curated entry.
-                if key in reserved_names:
-                    audit.append({
-                        "name": title, "type": entity_type,
-                        "status": "covered_by_seed",
-                        "canonical_key": reserved_names[key],
-                    })
-                    continue
-
-                # Already discovered (regex or earlier, more specific category).
-                if key in catalog:
-                    audit.append({
-                        "name": title, "type": entity_type,
-                        "status": "already_in_catalog",
-                        "canonical_key": key,
-                    })
-                    continue
-
-                catalog[key] = {
+                candidates[key].append({
                     "name": title,
-                    "type": entity_type,
-                    "aliases": [],
-                }
-                audit.append({
-                    "name": title, "type": entity_type,
-                    "status": "fandom_category",
+                    "type": kind,
                     "method": "category_membership",
                 })
 
+    blocked = set()
+    # Specific entity types take priority over their parent types.
+    parents = {
+        "playable_character": "character",
+        "npc": "character",
+        "world_quest": "quest",
+        "story_quest": "quest",
+        "archon_quest": "quest",
+        "boss": "enemy",
+        "character_ascension_material": "material",
+        "weapon_ascension_material": "material",
+        "talent_material": "material",
+    }
+
+    for key, rows in sorted(candidates.items()):
+        names = {row["name"] for row in rows}
+        types = {row["type"] for row in rows if row["type"] is not None}
+        # Remove redundant generic classifications.
+        types -= {parents[t] for t in types if t in parents}
+        name = min(names)
+        if key in catalog:
+            status = "covered_by_seed"
+        elif len(names) > 1:
+            status = "ambiguous_name"
+        elif "/" in name or ":" in name:
+            status = "review_title"
+        elif not types or not types <= ALLOWED_ENTITY_TYPE_SET:
+            status = "unclassified"
+        elif len(types) > 1:
+            status = "ambiguous_type"
+        else:
+            catalog[key] = {
+                "name": name,
+                "type": next(iter(types)),
+                "aliases": [],
+            }
+            status = "auto_classified"
+
+        if status in {
+            "ambiguous_name",
+            "ambiguous_type",
+            "review_title",
+        }:
+            blocked.add(key)
+
+        for row in rows:
+            row.setdefault("method", "lead_definition")
+
+            audit.append({
+                **row,
+                "status": status,
+                "candidate_key": key,
+            })
+
+    # Resolve aliases only after canonical discovery is complete.
+    resolve_aliases(catalog, audit, blocked)
     return catalog, audit
 
 def export_catalog(catalog, output_path: Path):

@@ -5,6 +5,7 @@ import json
 import spacy
 
 from pathlib import Path
+from filelock import FileLock
 
 from .utils_graph import entity_key
 from .extractor import GraphExtractor, extract_graph_from_chunk
@@ -14,16 +15,15 @@ from .prefilter import cheap_graph_filter
 
 log = logging.getLogger(__name__)
 
-def graph_source_hash(row:dict)->str:
-    payload={
-        "title":str(row.get("title") or ""),
-        "url":str(row.get("url") or ""),
-        "text":str(row.get("text") or "")}
-    raw=json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",",":"))
+def graph_source_hash(row: dict) -> str:
+    payload = {
+        "doc_id": int(row["doc_id"]),
+        "source": str(row["source"]),
+        "title": str(row.get("title") or ""),
+        "url": str(row.get("url") or ""),
+        "text": str(row.get("text") or ""),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def file_sha256(path: Path) -> str:
@@ -79,9 +79,7 @@ def get_graph_chunk_states(client, chunk_ids: list[int]) -> dict[int, dict]:
 
     rows=client.query("""
         UNWIND $chunk_ids AS chunk_id
-
         MATCH (c:Chunk {chunk_id:chunk_id})
-
         RETURN
             c.chunk_id AS chunk_id,
             c.content_hash AS content_hash,
@@ -171,6 +169,14 @@ def replace_graph_chunk(client, row:dict, extraction:dict, *, content_hash:str, 
         MERGE (c:Chunk {chunk_id:$chunk_id})
         SET c.doc_id=$doc_id,
             c.source=$source
+
+        WITH d, c
+
+        CALL (d, c) {
+            MATCH (old:Document)-[h:HAS_CHUNK]->(c)
+            WHERE old <> d
+            DELETE h
+        }
 
         MERGE (d)-[:HAS_CHUNK]->(c)
 
@@ -406,9 +412,28 @@ def set_pipeline_meta(conn: sqlite3.Connection, namespace: str, key: str, value:
             value=excluded.value,
             updated_at=excluded.updated_at
     """,(namespace, key, value))
-    conn.commit()
 
 def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool = False, prune: bool = True) -> None:
+    if conn.in_transaction:
+        raise RuntimeError("[GRAPH] Synchronization requires a dedicated connection")
+
+    db_path = conn.execute("PRAGMA database_list").fetchone()[2]
+    lock_path = db_path + ".graph.lock"
+    with FileLock(lock_path, timeout=0):
+        ensure_pipeline_meta_table(conn)
+        set_pipeline_meta(conn, "neo4j", "sync_status", "running",)
+        conn.commit()
+        try:
+            _sync_graph(cfg, conn, client, limit, force, prune,)
+        except BaseException as exc:
+            conn.rollback()
+            status = ("interrupted" if isinstance(exc, KeyboardInterrupt) else "failed")
+            set_pipeline_meta(conn, "neo4j", "sync_status", status,)
+            conn.commit()
+            log.exception("[GRAPH] Synchronization terminated status=%s", status,)
+            raise
+
+def _sync_graph(cfg: dict, conn, client, limit: int | None = None, force: bool = False, prune: bool = True) -> None:
     if limit is not None and limit < 1:
         raise ValueError("Graph limit must be positive")
 
@@ -425,7 +450,8 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
     if batch_size < 1:
         raise ValueError("Graph sync batch size must be positive")
 
-    ensure_pipeline_meta_table(conn)
+    version = conn.execute("PRAGMA data_version").fetchone()[0]
+    force = force or not ncfg.get("incremental", True)
     engine = GraphExtractor(cfg)
     log.info("[GRAPH] method=%s catalog_entities=%d", engine.method, len(engine.catalog),)
     prefilter_cfg = ncfg.get("prefilter", {}) or {}
@@ -440,7 +466,7 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
     else:
         log.info("[GRAPH] extractor unchanged signature=%s", extractor_sig[:12])
 
-    set_pipeline_meta(conn, "neo4j", "sync_status", "running",)
+    rejected: list[int] = []
 
     scanned=0
     processed=0
@@ -459,66 +485,40 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
             text=str(row["text"])
             content_hash=graph_source_hash(row)
             state=existing_states.get(chunk_id)
-            filter_result=cheap_graph_filter(text, title=str(row["title"]), min_score=prefilter_min_score)
             if prefilter_enabled:
-                filter_result = cheap_graph_filter(text, title=str(row["title"]), min_score=prefilter_min_score,)
+                filter_result = cheap_graph_filter(text, title=str(row["title"] or ""), min_score=prefilter_min_score,)
                 if not filter_result.eligible:
                     ineligible += 1
                     if state is not None:
-                        delete_graph_chunks(client, [chunk_id])
-                        removed_ineligible += 1
-
+                        rejected.append(chunk_id)
                     continue
+                log.debug("[GRAPH] eligible chunk=%s score=%d groups=%s", chunk_id, filter_result.score, filter_result.groups,)
 
-            log.debug("[GRAPH] eligible chunk=%s score=%d groups=%s hits=%s", chunk_id, filter_result.score, filter_result.groups, filter_result.hits,)
-
-            if (
-                not force
-                and state is not None
-                and state.get("content_hash") == content_hash
-                and state.get("extractor_signature") == extractor_sig
-            ):
+            if (not force and state is not None and state.get("content_hash") == content_hash and state.get("extractor_signature") == extractor_sig):
                 unchanged+=1
                 continue
-
             pending.append({
                 "row": row,
                 "content_hash": content_hash,
             })
-
             if limit is not None:
-                if processed + len(pending) >= limit:
+                if processed + failed + len(pending) >= limit:
                     break
 
         if not pending:
             continue
 
         try:
-            extractions = extract_pending_batch(
-                engine,
-                pending,
-                batch_size=nlp_batch_size,
-                workers=nlp_workers,
-            )
-
+            extractions = extract_pending_batch(engine, pending, batch_size=nlp_batch_size, workers=nlp_workers,)
         except Exception:
-            log.exception(
-                "[GRAPH] NLP batch failed; retrying individually"
-            )
-
+            log.exception("[GRAPH] NLP batch failed; retrying individually")
             extractions = []
-
             for item in pending:
                 try:
-                    extraction = engine.extract(
-                        str(item["row"]["text"] or "")
-                    )
+                    extraction = engine.extract(str(item["row"]["text"] or ""))
 
                 except Exception:
-                    log.exception(
-                        "[GRAPH] extraction failed chunk=%s",
-                        item["row"]["chunk_id"],
-                    )
+                    log.exception("[GRAPH] extraction failed chunk=%s", item["row"]["chunk_id"],)
                     extraction = None
 
                 extractions.append(extraction)
@@ -541,34 +541,49 @@ def build_graph(cfg: dict, conn, client, limit: int | None = None, force: bool =
             log.debug("[GRAPH] updated chunk=%s entities=%d relationships=%d", row["chunk_id"], len(extraction["entities"]), len(extraction["relationships"]),)
 
         log.info("[GRAPH] progress scanned=%d updated=%d unchanged=%d failed=%d", scanned, processed, unchanged, failed,)
-        if limit is not None and processed >= limit:
+        if limit is not None and processed + failed >= limit:
             break
 
-    stale_removed=0
-    if prune and limit is None and failed == 0:
-        stale_removed=prune_stale_graph_chunks(conn, client, batch_size=batch_size)
-        prune_graph_orphans(client)
-    elif prune and failed > 0:
-        log.warning("[GRAPH] pruning skipped due to extraction failed")
-    elif prune and limit is not None:
-        log.info("[GRAPH] stale pruning skipped because this is a limited test run")
+    if failed:
+        raise RuntimeError(f"[GRAPH] {failed} chunks failed. Pruning skipped. Retry without force.")
 
-    if limit is None and failed==0:
-        set_pipeline_meta(conn, "neo4j", "extractor_signature", extractor_sig)
-        set_pipeline_meta(conn, "neo4j", "extraction_method", engine.method,)
-        set_pipeline_meta(conn, "neo4j", "nlp_model", str(engine.nlp.meta.get("name", "unknown")),)
-        set_pipeline_meta(conn, "neo4j", "nlp_model_version", str(engine.nlp.meta.get("version", "unknown")),)
-        set_pipeline_meta(conn, "neo4j", "spacy_version", spacy.__version__,)
-        set_pipeline_meta(conn, "neo4j", "sync_status", "success")
-        log.info("[GRAPH] full synchronization committed signature=%s", extractor_sig[:12])
-    elif limit is not None:
-        set_pipeline_meta(conn, "neo4j", "sync_status", "limited")
-        log.info("[GRAPH] limited run; global extractor signature not committed")
-    else:
-        set_pipeline_meta(conn, "neo4j", "sync_status", "partial")
-        log.warning("[GRAPH] synchronization incomplete failures=%d", failed)
+    if not scanned:
+        raise RuntimeError("[GRAPH] No active wiki chunks found. Refusing to prune.")
 
-    log.info("[GRAPH] done scanned=%d updated=%d unchanged=%d ineligible=%d removed_ineligible=%d stale_removed=%d failed=%d", scanned, processed, unchanged, ineligible, removed_ineligible, stale_removed, failed)
+    if limit is not None:
+        set_pipeline_meta(conn, "neo4j", "sync_status", "limited",)
+        conn.commit()
+        log.info("[GRAPH] limited run scanned=%d updated=%d unchanged=%d", scanned, processed, unchanged,)
+        return
+
+    stale_removed = 0
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current_version = conn.execute("PRAGMA data_version").fetchone()[0]
+        if current_version != version:
+            raise RuntimeError("[GRAPH] SQLite changed during synchronization. Pruning skipped. Retry without force.")
+
+        if prune:
+            for ids in batched_rows(rejected, batch_size):
+                delete_graph_chunks(client, ids)
+                removed_ineligible += len(ids)
+
+            stale_removed = prune_stale_graph_chunks(conn, client, batch_size=batch_size,)
+            prune_graph_orphans(client)
+
+        metadata = {
+            "extractor_signature": extractor_sig,
+            "extraction_method": engine.method,
+            "nlp_model": str(engine.nlp.meta.get("name", "unknown")),
+            "nlp_model_version": str(engine.nlp.meta.get("version", "unknown")),
+            "spacy_version": spacy.__version__,
+            "sync_status": "success",
+        }
+
+        for key, value in metadata.items():
+            set_pipeline_meta(conn, "neo4j", key, value,)
+
+    log.info("[GRAPH] done scanned=%d updated=%d unchanged=%d ineligible=%d removed_ineligible=%d stale_removed=%d failed=%d", scanned, processed, unchanged, ineligible, removed_ineligible, stale_removed, failed,)
 
 def sqlite_active_chunk_ids(conn:sqlite3.Connection, chunk_ids:list[int]) -> set[int]:
     if not chunk_ids:

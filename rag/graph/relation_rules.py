@@ -218,7 +218,7 @@ LEXICAL_RULES: tuple[tuple[str, str, str], ...] = (
 # before fullmatch. e.g. "currently lives in" → "lives in".
 _LEADING_MODIFIERS_RE = re.compile(
     r"^(?:(?:currently|formerly|originally|previously|now|still|also|too|"
-    r"recently|once|always|never|often|sometimes|usually|actually|simply|"
+    r"recently|once|always|often|sometimes|usually|actually|simply|"
     r"apparently|ostensibly|officially|reportedly|presumably|seemingly|"
     r"allegedly|historically|traditionally)\s+)+",
     re.IGNORECASE,
@@ -265,7 +265,7 @@ def lexical_candidates(sent):
 
 
 _ALLOWED_EXTRA_DEPS = {
-    "aux", "auxpass", "advmod", "neg",
+    "aux", "auxpass", "advmod",
     "det", "compound",
 }
 
